@@ -17,8 +17,16 @@ Every value sitting in a register is *known*. For each target t (ascending) the 
 where cost(R) is 0 if R is known, else its Horner count. A residual R that has to be built is
 kept in the pool as an intermediate. Candidates are tried cheapest first; an IllegalStep (an
 intermediate above value_limit) rolls back and tries the next; double-and-add is the always-legal
-last resort. Like the baseline, every table size m and both digit modes are tried and the
-shortest program is kept.
+last resort.
+
+Target order:
+  sorted     ascending target value (v1)
+  greedy     at each step build the remaining target with the lowest estimated cost given the
+             current register contents (ties -> smaller target), so cheap targets become
+             building blocks for later ones
+
+Like the baseline, every table size m and both digit modes are tried, here also with every
+target order, and the shortest program is kept.
 """
 
 from __future__ import annotations
@@ -31,11 +39,14 @@ from ..submission import Program
 from .baseline import _digits
 
 MIN_POOL = 4  # one construction protects up to 3 pool registers and needs one more to write
+ORDERS = ("sorted", "greedy")
 
 
 class _Build:
-    def __init__(self, puzzle: Puzzle, m: int, balanced: bool):
-        self.m, self.balanced = m, balanced
+    def __init__(self, puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted"):
+        if order not in ORDERS:
+            raise ValueError(f"unknown target order {order!r}")
+        self.m, self.balanced, self.order = m, balanced, order
         self.B = 2 * m if balanced else m + 1
         self.b = ProgramBuilder(puzzle)
         self.lru: OrderedDict[int, None] = OrderedDict()  # pool registers, least recent first
@@ -184,49 +195,83 @@ class _Build:
             b.emit("/", ur, xr, self.alloc({ur, xr}))
             self.touch(ur, xr)
 
+    def est_cost(self, t: int, K: dict[int, int]) -> int:
+        """Cheapest priced construction of t (what candidates() would try first)."""
+        best = self.horner_cost(t)
+        tb = t.bit_length()
+        for u in K:
+            if best <= 1:
+                break
+            R = abs(t - u)
+            if R in K:
+                best = 1
+                break
+            if R.bit_length() < tb:
+                best = min(best, 1 + self.horner_cost(R))
+            if 2 <= u <= t:
+                q = t // u
+                for v in (q, q + 1):
+                    if v >= 2 and v in K:
+                        R = t - v * u
+                        c = 1 if R == 0 else 2 + (0 if abs(R) in K else self.horner_cost(abs(R)))
+                        best = min(best, c)
+            elif u > t and u % t == 0 and u // t in K:
+                best = 1
+        return best
+
+    def build_target(self, t: int) -> None:
+        b = self.b
+        K = self.known()
+        for _, _, cand in self.candidates(t, K):
+            cp, lru = b.checkpoint(), list(self.lru)
+            try:
+                self.realize(t, cand, K)
+                break
+            except IllegalStep:
+                b.rollback(cp)
+                self.lru = OrderedDict.fromkeys(lru)
+        else:
+            self.double_and_add(t, self.alloc())
+        if t in b.remaining:
+            raise AssertionError(f"{b.puzzle.id}: construction did not produce {t}")
+
     def run(self) -> Program:
         b = self.b
         self.setup()
-        for t in sorted(b.remaining):
-            if t not in b.remaining:
-                continue
-            K = self.known()
-            for _, _, cand in self.candidates(t, K):
-                cp, lru = b.checkpoint(), list(self.lru)
-                try:
-                    self.realize(t, cand, K)
-                    break
-                except IllegalStep:
-                    b.rollback(cp)
-                    self.lru = OrderedDict.fromkeys(lru)
-            else:
-                self.double_and_add(t, self.alloc())
-            if t in b.remaining:
-                raise AssertionError(f"{b.puzzle.id}: construction did not produce {t}")
+        if self.order == "sorted":
+            for t in sorted(b.remaining):
+                if t in b.remaining:
+                    self.build_target(t)
+        else:
+            while b.remaining:
+                K = self.known()
+                self.build_target(min(b.remaining, key=lambda t: (self.est_cost(t, K), t)))
         return b.program
 
 
-def _build(puzzle: Puzzle, m: int, balanced: bool) -> Program | None:
+def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted") -> Program | None:
     starts, limit = puzzle.starting_values, puzzle.value_limit
     base = 2 * m if balanced else m + 1
     table_regs = m - (1 in starts)
     if len(starts) + table_regs + 1 + MIN_POOL > puzzle.registers or base > limit:
         return None
     try:
-        return _Build(puzzle, m, balanced).run()
+        return _Build(puzzle, m, balanced, order).run()
     except IllegalStep:
         return None
 
 
-def solve_reuse(puzzle: Puzzle, max_m: int | None = None) -> Program:
-    """Return the shortest reuse-aware program over all table sizes m and both digit modes."""
+def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS) -> Program:
+    """Return the shortest reuse-aware program over all table sizes m, both digit modes and
+    the given target orders ("sorted" alone reproduces reuse v1)."""
     best: Program | None = None
     top = min(puzzle.registers, max_m or puzzle.registers)
     for m in range(1, top + 1):
         for balanced in (True, False):
-            prog = _build(puzzle, m, balanced)
-            if prog is not None and (best is None or len(prog) < len(best)):
-                best = prog
+            for order in orders:
+                prog = _build(puzzle, m, balanced, order)
+                if prog is not None and (best is None or len(prog) < len(best)):
+                    best = prog
     if best is None:
         raise RuntimeError(f"{puzzle.id}: reuse solver found no program")
     return best
