@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "elfcalc"
+version = "0.1.0"
+description = "Solver tooling for Kaggle Santa 2026 - The Elf Calculator"
+requires-python = ">=3.10"
+dependencies = []  # core tooling is stdlib-only
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+fast = ["numpy>=1.24", "numba>=0.59"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,68 @@
+# Kaggle Santa 2026 – The Elf Calculator
+
+Competition: https://www.kaggle.com/competitions/santa-2026
+Final submission deadline: **January 28, 2027, 23:59 UTC** (entry/merger deadline: January 21, 2027).
+
+## Problem in one paragraph
+
+Each of 1,000 puzzles gives a few small `starting_values` (in registers 0..), a sorted list of up
+to 32 `targets` (up to 10^18), a `value_limit`, and 48 registers. A program is a list of
+instructions `["op", i, j, d]` with `op` in `+ - * /` that write `regs[i] op regs[j]` to `regs[d]`.
+Every value must be a positive integer ≤ `value_limit` (intermediates included), subtraction must
+stay positive, division must be exact. Each target must appear in some register at least once.
+**Score = total instruction count over all 1,000 programs (lower is better).** Any invalid program
+rejects the whole submission. Limits: 4,096 instructions and 128 KiB per program cell.
+
+## Layout
+
+```
+data/                 competition CSVs (git-ignored) – see data/README.md
+src/elfcalc/
+  puzzle.py           Puzzle dataclass, load_puzzles()
+  validate.py         exact rule replay: run_program(), validate_submission()
+  builder.py          ProgramBuilder – emit instructions with live legality checks
+  submission.py       read/write submission CSVs (compact JSON, proper CSV quoting)
+  solvers/baseline.py digit-table + balanced Horner baseline
+scripts/
+  solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
+  score.py            validate a submission and print score (+ per-family on practice)
+  merge.py            keep the shortest valid program per puzzle across CSVs
+tests/                pytest suite (rules edge cases, randomized baseline checks)
+notebooks/            exploration
+submissions/          generated CSVs (git-ignored)
+```
+
+## Quick start
+
+```bash
+python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"                             # add ,fast for numpy/numba later
+
+python -m pytest
+python scripts/solve_baseline.py                    # -> submissions/baseline.csv
+python scripts/score.py submissions/baseline.csv
+python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
+```
+
+The scripts also run without installing (they add `src/` to the path).
+
+## Scores so far
+
+| Submission | Score | vs. lower bound (26,898) |
+|---|---:|---:|
+| `sample_submission.csv` | 1,490,379 | 55.4× |
+| baseline (digit table + balanced Horner) | 319,824 | 11.9× |
+
+Practice set (200 puzzles) baseline: 64,758 vs. lower bound 5,288. The `lower_bound` is loose
+(one instruction per missing target); real optima are higher.
+
+## Writing a new solver
+
+1. Add `src/elfcalc/solvers/<name>.py` exposing `solve(puzzle) -> list[instruction]`.
+2. Build programs through `ProgramBuilder` so illegal steps fail immediately.
+3. Always `run_program()` the result before writing; then `merge.py` with previous bests.
+
+Ideas worth exploring: reusing earlier targets/prefixes as building blocks for later ones
+(the `shared` family has near-duplicate targets), exploiting factor structure (`multiplicative`
+family), smarter digit tables chosen per puzzle, beam/A* search over short programs for small
+puzzles, and moving hot loops to Numba or C++ once a promising method is found.

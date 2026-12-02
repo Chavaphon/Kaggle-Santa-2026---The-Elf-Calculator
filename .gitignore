@@ -1,0 +1,24 @@
+# Competition data (download from Kaggle; not redistributable)
+data/*.csv
+data/*.zip
+
+# Generated submissions (keep the folder)
+submissions/*
+!submissions/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+build/
+dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
