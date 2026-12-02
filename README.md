@@ -23,12 +23,14 @@ src/elfcalc/
   builder.py          ProgramBuilder – emit instructions with live legality checks
   submission.py       read/write submission CSVs (compact JSON, proper CSV quoting)
   solvers/baseline.py digit-table + balanced Horner baseline
+  solvers/reuse.py    reuse v1: LRU register pool, cheapest of Horner / u±R / u·x±R / u÷x per target
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
+  solve_reuse.py      same for the reuse solver (-> submissions/reuse.csv)
   score.py            validate a submission and print score (+ per-family on practice)
   merge.py            keep the shortest valid program per puzzle across CSVs
-tests/                pytest suite (rules edge cases, randomized baseline checks)
+tests/                pytest suite (rules edge cases, randomized solver validity checks)
 notebooks/            exploration (01_structure_mining: hidden generator relations per family)
 submissions/          generated CSVs (git-ignored)
 ```
@@ -41,7 +43,8 @@ pip install -e ".[dev]"                             # add ,fast for numpy/numba 
 
 python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
-python scripts/score.py submissions/baseline.csv
+python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~15 s on 16 cores)
+python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
 ```
 
@@ -69,6 +72,7 @@ The scripts also run without installing (they add `src/` to the path).
 |---|---:|---:|---:|
 | `sample_submission.csv` | 1,490,379 | – | 55.4× |
 | baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
+| reuse v1 (register pool + delta/multiple/division) | 292,901 | – | 10.9× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -79,8 +83,20 @@ uvx --with six kaggle competitions submit santa-2026 -f submissions/best.csv -m 
 uvx --with six kaggle competitions submissions santa-2026
 ```
 
-Practice set (200 puzzles) baseline: 64,758 vs. lower bound 5,288. The `lower_bound` is loose
-(one instruction per missing target); real optima are higher.
+Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, vs. lower bound 5,288. The
+`lower_bound` is loose (one instruction per missing target); real optima are higher.
+
+Practice instructions per missing target (`score.py` ratio, tiers pooled):
+
+| Family | baseline | reuse v1 | change |
+|---|---:|---:|---:|
+| independent | 15.8 | 15.3 | −3.5% |
+| mixed | 13.8 | 13.0 | −5.8% |
+| multiplicative | 7.6 | 6.8 | −10.2% |
+| shared | 11.5 | 10.0 | −13.6% |
+| tiny | 2.2 | 1.7 | −20.5% |
+
+Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
 
 ## Notebooks
 

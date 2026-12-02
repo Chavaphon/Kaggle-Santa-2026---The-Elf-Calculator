@@ -31,6 +31,15 @@ class ProgramBuilder:
     def done(self) -> bool:
         return not self.remaining
 
+    def checkpoint(self) -> tuple:
+        """Snapshot to pass to rollback() if a multi-step construction hits an IllegalStep."""
+        return len(self.program), self.regs.copy(), self.remaining.copy()
+
+    def rollback(self, cp: tuple) -> None:
+        n, regs, remaining = cp
+        del self.program[n:]
+        self.regs, self.remaining = regs.copy(), remaining.copy()
+
     def peek(self, op: str, i: int, j: int) -> int:
         """Value the instruction would produce, or raise IllegalStep."""
         a, b = self.regs[i], self.regs[j]
