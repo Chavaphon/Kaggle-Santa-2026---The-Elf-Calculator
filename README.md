@@ -72,7 +72,7 @@ The scripts also run without installing (they add `src/` to the path).
 |---|---:|---:|---:|
 | `sample_submission.csv` | 1,490,379 | – | 55.4× |
 | baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
-| reuse v1 (register pool + delta/multiple/division) | 292,901 | – | 10.9× |
+| reuse v1 (register pool + delta/multiple/division) | 292,901 | 292,901 (2026-12-02) | 10.9× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
