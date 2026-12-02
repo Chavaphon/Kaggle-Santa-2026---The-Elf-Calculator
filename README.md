@@ -23,12 +23,13 @@ src/elfcalc/
   builder.py          ProgramBuilder – emit instructions with live legality checks
   submission.py       read/write submission CSVs (compact JSON, proper CSV quoting)
   solvers/baseline.py digit-table + balanced Horner baseline
+  analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
   score.py            validate a submission and print score (+ per-family on practice)
   merge.py            keep the shortest valid program per puzzle across CSVs
 tests/                pytest suite (rules edge cases, randomized baseline checks)
-notebooks/            exploration
+notebooks/            exploration (01_structure_mining: hidden generator relations per family)
 submissions/          generated CSVs (git-ignored)
 ```
 
@@ -64,6 +65,19 @@ uvx --with six kaggle competitions submissions santa-2026
 
 Practice set (200 puzzles) baseline: 64,758 vs. lower bound 5,288. The `lower_bound` is loose
 (one instruction per missing target); real optima are higher.
+
+## Notebooks
+
+```bash
+python -m pip install -e ".[dev,nb]"
+jupyter nbconvert --to notebook --execute --inplace notebooks/01_structure_mining.ipynb   # ~2 min
+```
+
+Key findings from `01_structure_mining` (practice, observed vs. chance; carries over to the scored set):
+`shared` puzzles are 48% explained by reuse relations (8% chance), `mixed` 15% (4%), `independent` show
+no structure at all (~23% of scored puzzles), and `multiplicative` structure is mostly shared factors.
+Ranked by payoff: one hidden step `(u·k or u±v) ± w + r` > near-duplicates / `u ± v + r` > `u·k + r` >
+hidden shared factors; skip `u·v + r`. Estimated reuse saving: 2–5% of total cost, 6–15% on `shared`.
 
 ## Writing a new solver
 
