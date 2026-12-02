@@ -35,7 +35,7 @@ submissions/          generated CSVs (git-ignored)
 ## Quick start
 
 ```bash
-python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
+python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"                             # add ,fast for numpy/numba later
 
 python -m pytest
@@ -43,6 +43,22 @@ python scripts/solve_baseline.py                    # -> submissions/baseline.cs
 python scripts/score.py submissions/baseline.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
 ```
+
+**Windows** (only the `py` launcher on PATH, no `python`):
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1                          # cmd.exe: .venv\Scripts\activate.bat
+python -m pip install -e ".[dev]"                   # inside the venv, `python` resolves
+
+python -m pytest
+python scripts/solve_baseline.py
+```
+
+Once the venv is active, `python` points at `.venv`. Without activating, call
+`.venv\Scripts\python` directly. If PowerShell blocks `Activate.ps1`, run
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once. Use `py -3.12 -m venv .venv` to pick
+another installed interpreter (`py -0p` lists them).
 
 The scripts also run without installing (they add `src/` to the path).
 
