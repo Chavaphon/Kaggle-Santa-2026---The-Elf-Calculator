@@ -12,6 +12,7 @@ dependencies = []  # core tooling is stdlib-only
 [project.optional-dependencies]
 dev = ["pytest>=7"]
 fast = ["numpy>=1.24", "numba>=0.59"]
+nb = ["ipykernel>=6", "nbconvert>=7"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
