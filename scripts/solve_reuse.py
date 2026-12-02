@@ -2,19 +2,22 @@
 
   python scripts/solve_reuse.py                       # scored puzzles -> submissions/reuse.csv
   python scripts/solve_reuse.py --puzzles data/practice_puzzles.csv -o submissions/practice_reuse.csv
+  python scripts/solve_reuse.py --orders sorted        # reuse v1 (ascending target order only)
 """
 
 import argparse
 import time
+from functools import partial
 from multiprocessing import Pool
 
 import _path  # noqa: F401
 from elfcalc import load_puzzles, run_program, write_submission
 from elfcalc.solvers import solve_reuse
+from elfcalc.solvers.reuse import ORDERS
 
 
-def _solve(p):
-    prog = solve_reuse(p)
+def _solve(p, orders):
+    prog = solve_reuse(p, orders=orders)
     return p.id, prog, run_program(p, prog)  # validate every program before writing
 
 
@@ -23,12 +26,13 @@ if __name__ == "__main__":
     ap.add_argument("--puzzles", default=str(_path.ROOT / "data" / "puzzles.csv"))
     ap.add_argument("-o", "--out", default=str(_path.ROOT / "submissions" / "reuse.csv"))
     ap.add_argument("-j", "--jobs", type=int, default=None, help="worker processes (default: all cores)")
+    ap.add_argument("--orders", nargs="+", choices=ORDERS, default=list(ORDERS), help="target orders to try")
     args = ap.parse_args()
 
     puzzles = load_puzzles(args.puzzles)
     t0 = time.time()
     with Pool(args.jobs) as pool:
-        results = pool.map(_solve, list(puzzles.values()), chunksize=8)
+        results = pool.map(partial(_solve, orders=tuple(args.orders)), list(puzzles.values()), chunksize=8)
     programs = {pid: prog for pid, prog, _ in results}
     total = sum(n for *_, n in results)
     write_submission(args.out, {pid: programs[pid] for pid in puzzles})

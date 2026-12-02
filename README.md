@@ -23,7 +23,8 @@ src/elfcalc/
   builder.py          ProgramBuilder – emit instructions with live legality checks
   submission.py       read/write submission CSVs (compact JSON, proper CSV quoting)
   solvers/baseline.py digit-table + balanced Horner baseline
-  solvers/reuse.py    reuse v1: LRU register pool, cheapest of Horner / u±R / u·x±R / u÷x per target
+  solvers/reuse.py    reuse: LRU register pool, cheapest of Horner / u±R / u·x±R / u÷x per target,
+                      sorted or greedy cheapest-next target order (v2 tries both)
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
@@ -43,7 +44,7 @@ pip install -e ".[dev]"                             # add ,fast for numpy/numba 
 
 python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
-python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~15 s on 16 cores)
+python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~50 s on 16 cores)
 python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
 ```
@@ -73,6 +74,7 @@ The scripts also run without installing (they add `src/` to the path).
 | `sample_submission.csv` | 1,490,379 | – | 55.4× |
 | baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
 | reuse v1 (register pool + delta/multiple/division) | 292,901 | 292,901 (2026-12-02) | 10.9× |
+| reuse v2 (+ greedy cheapest-next target order) | 287,977 | – | 10.7× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -83,20 +85,22 @@ uvx --with six kaggle competitions submit santa-2026 -f submissions/best.csv -m 
 uvx --with six kaggle competitions submissions santa-2026
 ```
 
-Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, vs. lower bound 5,288. The
+Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, reuse v2 58,790, vs. lower bound 5,288. The
 `lower_bound` is loose (one instruction per missing target); real optima are higher.
 
 Practice instructions per missing target (`score.py` ratio, tiers pooled):
 
-| Family | baseline | reuse v1 | change |
-|---|---:|---:|---:|
-| independent | 15.8 | 15.3 | −3.5% |
-| mixed | 13.8 | 13.0 | −5.8% |
-| multiplicative | 7.6 | 6.8 | −10.2% |
-| shared | 11.5 | 10.0 | −13.6% |
-| tiny | 2.2 | 1.7 | −20.5% |
+| Family | baseline | reuse v1 | v1 vs. baseline | reuse v2 | v2 vs. v1 |
+|---|---:|---:|---:|---:|---:|
+| independent | 15.8 | 15.27 | −3.5% | 14.98 | −1.9% |
+| mixed | 13.8 | 12.98 | −5.8% | 12.85 | −1.0% |
+| multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% |
+| shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% |
+| tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% |
 
 Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
+Reuse v2 keeps the shorter of sorted and greedy order, so it is never worse than v1 (shorter on
+847 of 1,000). `python scripts/solve_reuse.py --orders sorted` reproduces v1.
 
 ## Notebooks
 
