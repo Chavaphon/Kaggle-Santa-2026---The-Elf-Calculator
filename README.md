@@ -48,10 +48,19 @@ The scripts also run without installing (they add `src/` to the path).
 
 ## Scores so far
 
-| Submission | Score | vs. lower bound (26,898) |
-|---|---:|---:|
-| `sample_submission.csv` | 1,490,379 | 55.4× |
-| baseline (digit table + balanced Horner) | 319,824 | 11.9× |
+| Submission | Local score | Kaggle public LB | vs. lower bound (26,898) |
+|---|---:|---:|---:|
+| `sample_submission.csv` | 1,490,379 | – | 55.4× |
+| baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
+
+The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
+
+Submitting: the Kaggle CLI 2.2.5 package leaves out its `six` dependency, so run it through uvx:
+
+```bash
+uvx --with six kaggle competitions submit santa-2026 -f submissions/best.csv -m "<note>"
+uvx --with six kaggle competitions submissions santa-2026
+```
 
 Practice set (200 puzzles) baseline: 64,758 vs. lower bound 5,288. The `lower_bound` is loose
 (one instruction per missing target); real optima are higher.
