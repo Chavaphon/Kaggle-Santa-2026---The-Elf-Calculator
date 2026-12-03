@@ -77,7 +77,7 @@ The scripts also run without installing (they add `src/` to the path).
 | baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
 | reuse v1 (register pool + delta/multiple/division) | 292,901 | 292,901 (2026-12-02) | 10.9× |
 | reuse v2 (+ greedy cheapest-next target order) | 287,977 | 287,977 (2026-12-02) | 10.7× |
-| reuse v3 (+ sums, built multipliers, two-step, hidden shared factors) | 267,767 | – | 9.95× |
+| reuse v3 (+ sums, built multipliers, two-step, hidden shared factors) | 267,767 | 267,767 (2026-12-03) | 9.95× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
