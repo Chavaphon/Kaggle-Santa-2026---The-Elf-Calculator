@@ -98,6 +98,21 @@ def test_two_step_negated_and_not_self_built():
             assert w is None or not st._uses(w.inner, x)
 
 
+def test_find_two_steps_ranked_and_consistent():
+    u, v = 59_021_881, 10_974_352_123
+    t = 37 * u + v - 11
+    known = sorted([3, 5, 7, u, v, 2 * v + 9, t])
+    hs, hmap = st.hidden_candidates(known, 10**13, P)
+    pool = [x for x in known if x != t]
+    ws = st.find_two_steps(t, pool, hs, hmap, P, top=3)
+    assert 1 <= len(ws) <= 3
+    for w in ws:
+        _ok(w, t)
+    assert [st._rank(w) for w in ws] == sorted(st._rank(w) for w in ws)
+    assert ws[0] == st.find_two_step(t, pool, hs, hmap, P)
+    assert st.find_two_steps(10**12 + 39, [2, 3], *st.hidden_candidates([2, 3], 10**13, P), P) == []
+
+
 def test_exact_shared_factor_any_k():
     h = 7_867 * 1_201
     targets = [h * 123_457, h * 9_999_991, 10**15 + 3]

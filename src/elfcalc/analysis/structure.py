@@ -208,7 +208,14 @@ def _uses(w: Witness, t: int) -> bool:
 
 def find_two_step(t: int, pool: list[int], hs: list[int], hmap: dict[int, Witness], p: Params) -> Witness | None:
     """t = h + v + r or v - h + r with h from ``hidden_candidates`` (not built from t itself)."""
-    best = None
+    ws = find_two_steps(t, pool, hs, hmap, p, top=1)
+    return ws[0] if ws else None
+
+
+def find_two_steps(t: int, pool: list[int], hs: list[int], hmap: dict[int, Witness], p: Params,
+                   top: int = 4) -> list[Witness]:
+    """The ``top`` best two-step witnesses for t (at most one per outer operand and form)."""
+    ws = []
     for v in pool:
         for kind, x in (("two_step", t - v), ("two_step", t + v), ("two_step_neg", v - t)):
             if x <= 0:
@@ -223,8 +230,9 @@ def find_two_step(t: int, pool: list[int], hs: list[int], hmap: dict[int, Witnes
                 w = Witness(kind, t, h, t - x, x - h, hmap[h])
             else:
                 w = Witness(kind, t, h, v, h - x, hmap[h])
-            best = _best([best, w])
-    return best
+            ws.append(w)
+    ws.sort(key=_rank)  # stable: the first minimum is what _best would pick
+    return ws[:top]
 
 
 # ---------------------------------------------------------------- hidden shared factors

@@ -1,4 +1,4 @@
-"""Reuse solver v1: digit table + LRU register pool + cheapest-construction choice per target.
+"""Reuse solver: digit table + LRU register pool + cheapest-construction choice per target.
 
 Layout (registers):
   starting values   keep their registers and join the pool
@@ -7,17 +7,27 @@ Layout (registers):
   pool              every other register; holds starting values, targets and intermediates and
                     is recycled least-recently-used first once full
 
-Every value sitting in a register is *known*. For each target t (ascending) the solver prices
+Every value sitting in a register is *known*. ``c(x)`` is 0 if x is known, else its Horner count.
+For each target t the solver prices
 
   scratch    Horner(t) in base B                      cost = Horner instruction count
-  delta      u ± R          u known, R = |t - u|      cost = 1 + cost(R)
-  multiple   u * x ± R      u, x known, R small       cost = 1 + [R != 0] * (1 + cost(R))
+  delta      u ± R          u known, R = |t - u|      cost = 1 + c(R)
+  mul        u * x ± R      u, x known, R small       cost = 1 + [R != 0] * (1 + c(R))
   division   u / x          u, x known                cost = 1
 
-where cost(R) is 0 if R is known, else its Horner count. A residual R that has to be built is
-kept in the pool as an intermediate. Candidates are tried cheapest first; an IllegalStep (an
-intermediate above value_limit) rolls back and tries the next; double-and-add is the always-legal
-last resort.
+and, with the v3 constructions (issue #6, ranked by the structure-mining notebook):
+
+  scale      u * k ± R      u known, k built          cost = c(k) + mul cost
+  sum        u ± v ± r      u, v known                cost = 1 + [r != 0] * (1 + c(r))
+  two_step   (h ± w) ± r    h = one step from known values (u*k, u±v, u*v), mined per puzzle
+                                                      cost = 2 + c(leaves) + tail
+  hidden     h * k ± r      h a hidden shared factor of several targets (mined per puzzle); h is
+                            built once and stays in the pool. Priced with build(h) split over
+                            the group's remaining targets, so the target order sees the sharing.
+
+A value that has to be built is kept in the pool as an intermediate. Candidates are tried
+cheapest first; an IllegalStep (an intermediate above value_limit, or no pool register left)
+rolls back and tries the next; double-and-add is the always-legal last resort.
 
 Target order:
   sorted     ascending target value (v1)
@@ -26,27 +36,35 @@ Target order:
              building blocks for later ones
 
 Like the baseline, every table size m and both digit modes are tried, here also with every
-target order, and the shortest program is kept.
+target order, and the shortest program is kept. ``constructions=V2`` reproduces reuse v2.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
 
+from ..analysis.structure import _nearest
 from ..builder import IllegalStep, ProgramBuilder
 from ..puzzle import Puzzle
 from ..submission import Program
 from .baseline import _digits
+from .hidden import Plan, mine_plan
 
 MIN_POOL = 4  # one construction protects up to 3 pool registers and needs one more to write
 ORDERS = ("sorted", "greedy")
+V2 = frozenset({"delta", "mul", "div"})
+V3 = V2 | {"scale", "sum", "two_step", "hidden"}
+INNER_OP = {"scale": "*", "product": "*", "sum": "+", "diff": "-"}  # two-step hidden value h
 
 
 class _Build:
-    def __init__(self, puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted"):
+    def __init__(self, puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted",
+                 constructions=V2, plan: Plan | None = None):
         if order not in ORDERS:
             raise ValueError(f"unknown target order {order!r}")
         self.m, self.balanced, self.order = m, balanced, order
+        self.kinds = frozenset(constructions)
+        self.plan = plan or Plan()
         self.B = 2 * m if balanced else m + 1
         self.b = ProgramBuilder(puzzle)
         self.lru: OrderedDict[int, None] = OrderedDict()  # pool registers, least recent first
@@ -92,6 +110,8 @@ class _Build:
                 break
             if victim is None:
                 victim = r
+        if victim is None:
+            raise IllegalStep("no unprotected pool register left")
         self.lru.move_to_end(victim)
         return victim
 
@@ -137,103 +157,186 @@ class _Build:
 
     # ------------------------------------------------------------ constructions
 
-    def candidates(self, t: int, K: dict[int, int]) -> list[tuple]:
-        cands = [(self.horner_cost(t), 0, ("scratch",))]
+    def c(self, x: int, K: dict[int, int]) -> int:
+        """Instructions to have x in a register: 0 if known, else its Horner count."""
+        return 0 if x in K else self.horner_cost(x)
+
+    def tail(self, r: int, K: dict[int, int]) -> int:
+        """Instructions for a final "± r" step (none when r == 0)."""
+        return 0 if r == 0 else 1 + self.c(abs(r), K)
+
+    def gen(self, t: int, K: dict[int, int], Ks: list[int], allow_hidden: bool = True):
+        """Yield (cost, priority, candidate) for every priced construction of t."""
+        kinds, hc = self.kinds, self.horner_cost
+        scratch = hc(t)
+        yield scratch, 0, ("scratch",)
         tb = t.bit_length()
+        scale = "scale" in kinds
         for u in K:
             R = abs(t - u)
             if R in K:
-                cands.append((1, 1, ("delta", u, R)))
+                yield 1, 1, ("delta", u, R)
             elif R.bit_length() < tb:
-                cands.append((1 + self.horner_cost(R), 1, ("delta", u, R)))
+                yield 1 + hc(R), 1, ("delta", u, R)
             if 2 <= u <= t:  # u as multiplier x: t = v * u + R
                 q = t // u
                 for v in (q, q + 1):
-                    if v >= 2 and v in K:
-                        R = t - v * u
-                        c = 1 if R == 0 else 2 + (0 if abs(R) in K else self.horner_cost(abs(R)))
-                        cands.append((c, 2, ("mul", v, u, R)))
+                    if v < 2:
+                        continue
+                    if v in K:
+                        cv = 0
+                    elif scale and hc(v) < scratch:  # v is built (scale chains, h * k)
+                        cv = hc(v)
+                    else:
+                        continue
+                    R = t - v * u
+                    yield cv + (1 if R == 0 else 2 + self.c(abs(R), K)), 2, ("mul", v, u, R)
             elif u > t and u % t == 0 and u // t in K:
-                cands.append((1, 3, ("div", u, u // t)))
-        cands.sort(key=lambda c: (c[0], c[1]))
-        return cands
+                yield 1, 3, ("div", u, u // t)
+        if "sum" in kinds:  # t = u + v + r  or  u - v + r, u and v known
+            for u in Ks:
+                if u < t:
+                    v, sign = _nearest(Ks, t - u), 1
+                elif u > t:
+                    v, sign = _nearest(Ks, u - t), -1
+                    if v >= u:
+                        continue
+                else:
+                    continue
+                r = t - u - sign * v
+                cost = 1 + self.tail(r, K)
+                if cost < scratch:
+                    yield cost, 4, ("sum", u, v, sign, r)
+        if "two_step" in kinds:  # t = h ± w + r  or  w - h + r, h one step from known values
+            for w in self.plan.two_steps.get(t, ()):
+                if w.u in K:
+                    continue  # h is known: the sum construction covers it
+                inner = w.inner
+                cost = 2 + self.c(inner.u, K) + self.c(inner.v, K) + self.c(abs(w.v), K) + self.tail(w.r, K)
+                if cost < scratch:
+                    yield cost, 5, ("two", w)
+        if allow_hidden and "hidden" in kinds:  # t = h * k + r, h hidden and shared
+            remaining = self.b.remaining
+            for h in self.plan.by_target.get(t, ()):
+                if h in K:
+                    continue  # h is known: the mul construction covers it
+                members = self.plan.groups[h]
+                n = sum(1 for m in members if m[0] in remaining)
+                h_cost = None
+                for tt, k, r in members:
+                    if tt != t:
+                        continue
+                    if h_cost is None:
+                        h_cost = self.est_cost(h, K, Ks, allow_hidden=False)
+                    cost = h_cost / max(n, 1) + 1 + self.c(k, K) + self.tail(r, K)
+                    if cost < scratch:
+                        yield cost, 6, ("hidden", h, k, r)
 
-    def operand(self, v: int, K: dict[int, int], protect: set[int]) -> int:
-        """Register holding v, building v into a fresh pool register if it is not known."""
-        r = K.get(v)
-        if r is None:
-            r = self.alloc(protect)
-            self.horner(v, r)
-        protect.add(r)
-        return r
+    def candidates(self, t: int, K: dict[int, int], Ks: list[int] | None = None,
+                   allow_hidden: bool = True) -> list[tuple]:
+        if Ks is None:
+            Ks = sorted(K)
+        return sorted(self.gen(t, K, Ks, allow_hidden), key=lambda c: (c[0], c[1]))
+
+    def operands(self, vals, K: dict[int, int]) -> tuple[list[int], set[int]]:
+        """Registers holding vals, building unknown ones from scratch into fresh pool registers.
+        Every known operand is protected before anything is written, so no build evicts one."""
+        protect = {K[v] for v in vals if v in K}
+        built: dict[int, int] = {}
+        regs = []
+        for v in vals:
+            r = K.get(v, built.get(v))
+            if r is None:
+                r = self.alloc(protect)
+                self.horner(v, r)
+                protect.add(r)
+                built[v] = r
+            regs.append(r)
+        return regs, protect
 
     def realize(self, t: int, cand: tuple, K: dict[int, int]) -> None:
         b, kind = self.b, cand[0]
         if kind == "scratch":
             self.horner(t, self.alloc())
-            return
-        if kind == "delta":
+        elif kind == "delta":
             _, u, R = cand
-            ur = K[u]
-            protect = {ur}
-            rr = self.operand(R, K, protect)
+            (ur, rr), protect = self.operands((u, R), K)
             b.emit("+" if t > u else "-", ur, rr, self.alloc(protect))
             self.touch(ur, rr)
-        elif kind == "mul":
+        elif kind == "mul":  # t = u * x + R
             _, u, x, R = cand
-            ur, xr = K[u], K[x]
-            protect = {ur, xr}
-            rr = self.operand(abs(R), K, protect) if R else None
+            regs, protect = self.operands((u, x) + ((abs(R),) if R else ()), K)
             d = self.alloc(protect)
-            b.emit("*", ur, xr, d)
+            b.emit("*", regs[0], regs[1], d)
             if R:
-                b.emit("+" if R > 0 else "-", d, rr, d)
-            self.touch(ur, xr, *([rr] if R else []))
-        else:  # div
+                b.emit("+" if R > 0 else "-", d, regs[2], d)
+            self.touch(*regs)
+        elif kind == "div":
             _, u, x = cand
             ur, xr = K[u], K[x]
             b.emit("/", ur, xr, self.alloc({ur, xr}))
             self.touch(ur, xr)
+        elif kind == "sum":  # t = u + sign * v + r
+            _, u, v, sign, r = cand
+            regs, protect = self.operands((u, v) + ((abs(r),) if r else ()), K)
+            d = self.alloc(protect)
+            b.emit("+" if sign > 0 else "-", regs[0], regs[1], d)
+            if r:
+                b.emit("+" if r > 0 else "-", d, regs[2], d)
+            self.touch(*regs)
+        elif kind == "two":
+            w = cand[1]
+            inner, r = w.inner, w.r
+            regs, protect = self.operands((inner.u, inner.v, abs(w.v)) + ((abs(r),) if r else ()), K)
+            hr = self.alloc(protect)
+            b.emit(INNER_OP[inner.kind], regs[0], regs[1], hr)
+            protect.add(hr)
+            d = self.alloc(protect)
+            if w.kind == "two_step":  # t = h + sv + r
+                b.emit("+" if w.v > 0 else "-", hr, regs[2], d)
+            else:  # two_step_neg: t = w - h + r
+                b.emit("-", regs[2], hr, d)
+            if r:
+                b.emit("+" if r > 0 else "-", d, regs[3], d)
+            self.touch(hr, *regs)
+        elif kind == "hidden":  # build h once (it stays in the pool), then t = h * k + r
+            _, h, k, r = cand
+            self.build_value(h, allow_hidden=False)
+            self.realize(t, ("mul", k, h, r), self.known())
+        else:
+            raise ValueError(f"unknown construction {kind!r}")
 
-    def est_cost(self, t: int, K: dict[int, int]) -> int:
+    def est_cost(self, t: int, K: dict[int, int], Ks: list[int] | None = None,
+                 allow_hidden: bool = True) -> float:
         """Cheapest priced construction of t (what candidates() would try first)."""
-        best = self.horner_cost(t)
-        tb = t.bit_length()
-        for u in K:
-            if best <= 1:
-                break
-            R = abs(t - u)
-            if R in K:
-                best = 1
-                break
-            if R.bit_length() < tb:
-                best = min(best, 1 + self.horner_cost(R))
-            if 2 <= u <= t:
-                q = t // u
-                for v in (q, q + 1):
-                    if v >= 2 and v in K:
-                        R = t - v * u
-                        c = 1 if R == 0 else 2 + (0 if abs(R) in K else self.horner_cost(abs(R)))
-                        best = min(best, c)
-            elif u > t and u % t == 0 and u // t in K:
-                best = 1
+        if Ks is None:
+            Ks = sorted(K)
+        best = float("inf")
+        for c, _, _ in self.gen(t, K, Ks, allow_hidden):
+            if c < best:
+                best = c
+                if best <= 1:
+                    break
         return best
 
-    def build_target(self, t: int) -> None:
+    def build_value(self, v: int, allow_hidden: bool = True) -> None:
+        """Put v in a register: cheapest legal candidate, double-and-add as the last resort."""
         b = self.b
         K = self.known()
-        for _, _, cand in self.candidates(t, K):
+        for _, _, cand in self.candidates(v, K, allow_hidden=allow_hidden):
             cp, lru = b.checkpoint(), list(self.lru)
             try:
-                self.realize(t, cand, K)
-                break
+                self.realize(v, cand, K)
+                return
             except IllegalStep:
                 b.rollback(cp)
                 self.lru = OrderedDict.fromkeys(lru)
-        else:
-            self.double_and_add(t, self.alloc())
-        if t in b.remaining:
-            raise AssertionError(f"{b.puzzle.id}: construction did not produce {t}")
+        self.double_and_add(v, self.alloc())
+
+    def build_target(self, t: int) -> None:
+        self.build_value(t)
+        if t in self.b.remaining:
+            raise AssertionError(f"{self.b.puzzle.id}: construction did not produce {t}")
 
     def run(self) -> Program:
         b = self.b
@@ -245,31 +348,37 @@ class _Build:
         else:
             while b.remaining:
                 K = self.known()
-                self.build_target(min(b.remaining, key=lambda t: (self.est_cost(t, K), t)))
+                Ks = sorted(K)
+                self.build_target(min(b.remaining, key=lambda t: (self.est_cost(t, K, Ks), t)))
         return b.program
 
 
-def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted") -> Program | None:
+def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constructions=V2,
+           plan: Plan | None = None) -> Program | None:
     starts, limit = puzzle.starting_values, puzzle.value_limit
     base = 2 * m if balanced else m + 1
     table_regs = m - (1 in starts)
     if len(starts) + table_regs + 1 + MIN_POOL > puzzle.registers or base > limit:
         return None
     try:
-        return _Build(puzzle, m, balanced, order).run()
+        return _Build(puzzle, m, balanced, order, constructions, plan).run()
     except IllegalStep:
         return None
 
 
-def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS) -> Program:
+def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constructions=V3) -> Program:
     """Return the shortest reuse-aware program over all table sizes m, both digit modes and
-    the given target orders ("sorted" alone reproduces reuse v1)."""
+    the given target orders. ``constructions=V2`` reproduces reuse v2 ("sorted" alone: v1)."""
+    kinds = frozenset(constructions)
+    if not kinds <= V3 or not V2 <= kinds:
+        raise ValueError(f"constructions must include {sorted(V2)} and be within {sorted(V3)}")
+    plan = mine_plan(puzzle) if kinds & {"two_step", "hidden"} else None
     best: Program | None = None
     top = min(puzzle.registers, max_m or puzzle.registers)
     for m in range(1, top + 1):
         for balanced in (True, False):
             for order in orders:
-                prog = _build(puzzle, m, balanced, order)
+                prog = _build(puzzle, m, balanced, order, kinds, plan)
                 if prog is not None and (best is None or len(prog) < len(best)):
                     best = prog
     if best is None:

@@ -24,7 +24,9 @@ src/elfcalc/
   submission.py       read/write submission CSVs (compact JSON, proper CSV quoting)
   solvers/baseline.py digit-table + balanced Horner baseline
   solvers/reuse.py    reuse: LRU register pool, cheapest of Horner / u±R / u·x±R / u÷x per target,
-                      sorted or greedy cheapest-next target order (v2 tries both)
+                      sorted or greedy cheapest-next target order (v2 tries both); v3 adds
+                      u±v±r, u·k±r with k built, two-step (h±w±r) and hidden shared factors (h·k±r)
+  solvers/hidden.py   per-puzzle detection of hidden values / two-step witnesses for reuse v3
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
@@ -44,7 +46,7 @@ pip install -e ".[dev]"                             # add ,fast for numpy/numba 
 
 python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
-python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~50 s on 16 cores)
+python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~7 min on 16 cores)
 python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
 ```
@@ -75,6 +77,7 @@ The scripts also run without installing (they add `src/` to the path).
 | baseline (digit table + balanced Horner) | 319,824 | 319,824 (2026-12-02) | 11.9× |
 | reuse v1 (register pool + delta/multiple/division) | 292,901 | 292,901 (2026-12-02) | 10.9× |
 | reuse v2 (+ greedy cheapest-next target order) | 287,977 | 287,977 (2026-12-02) | 10.7× |
+| reuse v3 (+ sums, built multipliers, two-step, hidden shared factors) | 267,767 | – | 9.95× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -85,22 +88,37 @@ uvx --with six kaggle competitions submit santa-2026 -f submissions/best.csv -m 
 uvx --with six kaggle competitions submissions santa-2026
 ```
 
-Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, reuse v2 58,790, vs. lower bound 5,288. The
+Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, reuse v2 58,790, reuse v3 54,799, vs. lower bound 5,288. The
 `lower_bound` is loose (one instruction per missing target); real optima are higher.
 
 Practice instructions per missing target (`score.py` ratio, tiers pooled):
 
-| Family | baseline | reuse v1 | v1 vs. baseline | reuse v2 | v2 vs. v1 |
-|---|---:|---:|---:|---:|---:|
-| independent | 15.8 | 15.27 | −3.5% | 14.98 | −1.9% |
-| mixed | 13.8 | 12.98 | −5.8% | 12.85 | −1.0% |
-| multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% |
-| shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% |
-| tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% |
+| Family | baseline | reuse v1 | v1 vs. baseline | reuse v2 | v2 vs. v1 | reuse v3 | v3 vs. v2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| independent | 15.8 | 15.27 | −3.5% | 14.98 | −1.9% | 14.55 | −2.9% |
+| mixed | 13.8 | 12.98 | −5.8% | 12.85 | −1.0% | 12.17 | −5.3% |
+| multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% | 6.00 | −11.2% |
+| shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% | 8.58 | −11.8% |
+| tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% | 1.72 | 0.0% |
 
 Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
 Reuse v2 keeps the shorter of sorted and greedy order, so it is never worse than v1 (shorter on
-847 of 1,000). `python scripts/solve_reuse.py --orders sorted` reproduces v1.
+847 of 1,000). Reuse v3 is never worse than v2 on any scored puzzle (shorter on 982 of 1,000).
+`python scripts/solve_reuse.py --v2` reproduces v2 (practice 58,790 exactly) and
+`--v2 --orders sorted` reproduces v1. v3 runs the hidden-value detection once per puzzle, before
+the table/order sweep; the sweep itself is ~8× slower than v2 (practice ~2 min, scored ~7 min on
+16 cores).
+
+v3 ablation on practice (v3 = 54,799; drop one construction and re-solve):
+
+| dropped | practice score | cost of dropping |
+|---|---:|---:|
+| scale (u·k ± r, k built) | 57,676 | +2,877 |
+| hidden (h·k ± r, shared h) | 55,252 | +453 |
+| sum (u ± v ± r) | 55,032 | +233 |
+| two_step (h ± w ± r) | 54,956 | +157 |
+
+Detection (`solvers/hidden.py`) takes 29 s for all 1,000 scored puzzles on one core.
 
 ## Notebooks
 
