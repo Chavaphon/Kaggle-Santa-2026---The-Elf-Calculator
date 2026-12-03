@@ -2,7 +2,8 @@
 
   python scripts/solve_reuse.py                       # scored puzzles -> submissions/reuse.csv
   python scripts/solve_reuse.py --puzzles data/practice_puzzles.csv -o submissions/practice_reuse.csv
-  python scripts/solve_reuse.py --orders sorted        # reuse v1 (ascending target order only)
+  python scripts/solve_reuse.py --v2                   # reuse v2 constructions (no hidden values)
+  python scripts/solve_reuse.py --v2 --orders sorted   # reuse v1
 """
 
 import argparse
@@ -13,11 +14,11 @@ from multiprocessing import Pool
 import _path  # noqa: F401
 from elfcalc import load_puzzles, run_program, write_submission
 from elfcalc.solvers import solve_reuse
-from elfcalc.solvers.reuse import ORDERS
+from elfcalc.solvers.reuse import ORDERS, V2, V3
 
 
-def _solve(p, orders):
-    prog = solve_reuse(p, orders=orders)
+def _solve(p, orders, constructions):
+    prog = solve_reuse(p, orders=orders, constructions=constructions)
     return p.id, prog, run_program(p, prog)  # validate every program before writing
 
 
@@ -27,12 +28,13 @@ if __name__ == "__main__":
     ap.add_argument("-o", "--out", default=str(_path.ROOT / "submissions" / "reuse.csv"))
     ap.add_argument("-j", "--jobs", type=int, default=None, help="worker processes (default: all cores)")
     ap.add_argument("--orders", nargs="+", choices=ORDERS, default=list(ORDERS), help="target orders to try")
+    ap.add_argument("--v2", action="store_true", help="reuse v2 constructions only (no sum/scale/two-step/hidden)")
     args = ap.parse_args()
 
     puzzles = load_puzzles(args.puzzles)
     t0 = time.time()
     with Pool(args.jobs) as pool:
-        results = pool.map(partial(_solve, orders=tuple(args.orders)), list(puzzles.values()), chunksize=8)
+        results = pool.map(partial(_solve, orders=tuple(args.orders), constructions=V2 if args.v2 else V3), list(puzzles.values()), chunksize=8)
     programs = {pid: prog for pid, prog, _ in results}
     total = sum(n for *_, n in results)
     write_submission(args.out, {pid: programs[pid] for pid in puzzles})
