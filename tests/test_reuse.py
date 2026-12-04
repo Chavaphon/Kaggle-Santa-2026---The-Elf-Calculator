@@ -5,6 +5,7 @@ import pytest
 from elfcalc import Puzzle, run_program
 from elfcalc.builder import IllegalStep, ProgramBuilder
 from elfcalc.solvers import solve_baseline, solve_reuse
+from elfcalc.solvers.reuse import V3
 from test_baseline import random_puzzle
 
 
@@ -14,7 +15,7 @@ def test_reuse_always_valid(seed, orders):
     rng = random.Random(seed)
     for k in range(60):
         p = random_puzzle(rng, k)
-        prog = solve_reuse(p, max_m=10, orders=orders)  # small tables keep the sweep fast
+        prog = solve_reuse(p, max_m=10, orders=orders, constructions=V3)  # v4: test_mixed.py
         assert run_program(p, prog) == len(prog)
 
 
@@ -80,7 +81,7 @@ def test_builder_checkpoint_rollback():
 # ---------------------------------------------------------------- v3: hidden intermediates
 
 from elfcalc.solvers.hidden import mine_plan  # noqa: E402
-from elfcalc.solvers.reuse import MIN_POOL, ORDERS, V2, V3, _build  # noqa: E402
+from elfcalc.solvers.reuse import MIN_POOL, ORDERS, V2, _build  # noqa: E402
 
 
 def random_structured_puzzle(rng: random.Random, k: int) -> Puzzle:
