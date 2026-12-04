@@ -26,9 +26,12 @@ src/elfcalc/
   solvers/reuse.py    reuse: LRU register pool, cheapest of Horner / u±R / u·x±R / u÷x per target,
                       sorted or greedy cheapest-next target order (v2 tries both); v3 adds
                       u±v±r, u·k±r with k built, two-step (h±w±r) and hidden shared factors (h·k±r);
-                      v4 builds from scratch with mixed radix and sweeps wide tables
+                      v4 builds from scratch with mixed radix and sweeps wide tables;
+                      v5 adds per-puzzle tables with extra multipliers
   solvers/mixed.py    mixed-radix from-scratch plans (t = q·x ± r, weighted best-first search on q)
                       and the standalone mixed solver
+  solvers/table.py    per-puzzle table selection: extra table values (kept starts, s·B, s², B·k),
+                      ranked with a cheap planner
   solvers/hidden.py   per-puzzle detection of hidden values / two-step witnesses for reuse v3
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
@@ -50,7 +53,7 @@ pip install -e ".[dev]"                             # add ,fast for numpy/numba 
 
 python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
-python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~18 min, see below)
+python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~25 min, see below)
 python scripts/solve_mixed.py                       # -> submissions/mixed.csv (standalone mixed radix)
 python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
@@ -85,7 +88,10 @@ The scripts also run without installing (they add `src/` to the path).
 | reuse v3 (+ sums, built multipliers, two-step, hidden shared factors) | 267,767 | 267,767 (2026-12-03) | 9.95× |
 | mixed (standalone mixed radix, no reuse) | 270,029 | – | 10.0× |
 | reuse v4 (+ mixed-radix scratch builds, wide tables) | 250,911 | – | 9.33× |
-| best (merge of all of the above) | 250,158 | 250,158 (2026-12-04) | 9.30× |
+| best v4 (merge of all of the above) | 250,158 | 250,158 (2026-12-04) | 9.30× |
+| mixed + tables (standalone, per-puzzle tables) | 232,881 | – | 8.66× |
+| reuse v5 (+ per-puzzle tables) | 222,293 | – | 8.26× |
+| best (merge of all of the above) | 221,642 | – | 8.24× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -97,21 +103,21 @@ uvx --with six kaggle competitions submissions santa-2026
 ```
 
 Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, reuse v2 58,790, reuse v3 54,799, mixed 54,633,
-reuse v4 51,247, vs. lower bound 5,288. The
+reuse v4 51,247, mixed + tables 47,085, reuse v5 45,233, vs. lower bound 5,288. The
 `lower_bound` is loose (one instruction per missing target); real optima are higher.
 
 Practice instructions per missing target (`score.py` ratio, tiers pooled):
 
-| Family | baseline | reuse v1 | v1 vs. baseline | reuse v2 | v2 vs. v1 | reuse v3 | v3 vs. v2 | mixed | reuse v4 | v4 vs. v3 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| independent | 15.8 | 15.27 | −3.5% | 14.98 | −1.9% | 14.55 | −2.9% | 13.41 | 13.51 | −7.1% |
-| mixed | 13.8 | 12.98 | −5.8% | 12.85 | −1.0% | 12.17 | −5.3% | 11.63 | 11.21 | −7.9% |
-| multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% | 6.00 | −11.2% | 6.47 | 5.83 | −2.8% |
-| shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% | 8.58 | −11.8% | 9.63 | 8.09 | −5.7% |
-| tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% | 1.72 | 0.0% | 2.17 | 1.72 | 0.0% |
+| Family | baseline | reuse v1 | v1 vs. baseline | reuse v2 | v2 vs. v1 | reuse v3 | v3 vs. v2 | mixed | reuse v4 | v4 vs. v3 | mixed + tables | reuse v5 | v5 vs. v4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| independent | 15.8 | 15.27 | −3.5% | 14.98 | −1.9% | 14.55 | −2.9% | 13.41 | 13.51 | −7.1% | 11.34 | 11.42 | −15.5% |
+| mixed | 13.8 | 12.98 | −5.8% | 12.85 | −1.0% | 12.17 | −5.3% | 11.63 | 11.21 | −7.9% | 10.05 | 9.79 | −12.6% |
+| multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% | 6.00 | −11.2% | 6.47 | 5.83 | −2.8% | 5.72 | 5.48 | −6.1% |
+| shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% | 8.58 | −11.8% | 9.63 | 8.09 | −5.7% | 8.36 | 7.43 | −8.2% |
+| tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% | 1.72 | 0.0% | 2.17 | 1.72 | 0.0% | 1.86 | 1.72 | 0.0% |
 
 Bits per instruction (`score.py`: Σ log2(t) over missing targets / instructions) on practice
-`independent`: baseline 3.16, reuse v3 3.43, mixed 3.72, reuse v4 3.69.
+`independent`: baseline 3.16, reuse v3 3.43, mixed 3.72, reuse v4 3.69, mixed + tables 4.40, reuse v5 4.37.
 
 Mixed radix (issue #7, `solvers/mixed.py`) replaces fixed-base Horner for from-scratch builds.
 Each step writes `t = q·x ± r` with x ∈ {2..m, B} and r ∈ {1..m} from the table registers, so a
@@ -126,6 +132,22 @@ puzzles, equal on the rest). `--v3` reproduces v3 (practice 54,799 exactly). The
 baseline layout and wins 159 scored puzzles in the merge. On practice it beats v4 on 32 puzzles
 (29 `independent`, 3 `mixed`): reuse has little to offer there, and Horner-ranked refinement can miss the best
 mixed-radix table. Scored v4 run: ~18 min, standalone ~7 min, on this machine.
+
+Per-puzzle tables (issue #8, `solvers/table.py`) add extra table values next to 1..m and B. Each
+is pinned in a register and costs at most one instruction. Mixed radix uses them as multipliers and
+as chain starts (k ± r). What pays is more *large* multipliers (~2^9–2^13): a step writes log2(x)
+bits, and with more x to choose from, more steps find one that divides q or leaves a remainder in 1..m.
+Candidate families: starting values above m (kept in their registers, free), s·B, s², B², and
+B·k for the top digits k then B²·k. `rank_tables` prices a table by setup cost + Σ target plan
+cost with a cheap planner (300 expansions). It first picks the 2 best table sizes m (family B·k,
+m ∈ {12, 16, …, 36} ∪ the refined sizes), then prices every family at those sizes. The 3 best
+(`--tables`) are built in full with both target orders, and extras show up in the reuse pool's known
+values too. The search heuristic still uses the digit table alone (extras would inflate it toward BFS).
+With extras the best m drops (~24–28 instead of ~33–40), since registers go to multipliers.
+Reuse v5 keeps every v4 build, so it is never longer than v4 (practice: shorter on 169 of 200, never
+longer). `--v4` reproduces v4 (practice 51,247 exactly). The standalone solver with tables beats v5 on 37 practice puzzles.
+Scored: v5 is shorter than v4 on 876 of 1,000 puzzles, never longer. The standalone solver with tables wins 188
+in the merge. Practice v5 ~5.5 min (v4 ~3.5 min), scored v5 ~25 min, standalone ~14 min.
 
 Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
 Reuse v2 keeps the shorter of sorted and greedy order, so it is never worse than v1 (shorter on
@@ -167,5 +189,5 @@ hidden shared factors; skip `u·v + r`. Estimated reuse saving: 2–5% of total 
 
 Ideas worth exploring: reusing earlier targets/prefixes as building blocks for later ones
 (the `shared` family has near-duplicate targets), exploiting factor structure (`multiplicative`
-family), smarter digit tables chosen per puzzle, beam/A* search over short programs for small
+family), extra table values as remainders (not only multipliers), beam/A* search over short programs for small
 puzzles, and moving hot loops to Numba or C++ once a promising method is found.

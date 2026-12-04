@@ -16,7 +16,9 @@ A plan is (q0, steps): start from table value q0, then for each step (x, sign, r
 cur = cur·x + sign·r, where x == 1 means "no multiply" and r == 0 means "no add".
 
 Multipliers and remainders are only the pinned table registers, so a plan depends on
-(m, balanced, value_limit) alone and can be cached across builds and target orders.
+(m, balanced, value_limit, extras) alone and can be cached across builds and target orders.
+`extras` (issue #8, solvers/table.py) are per-puzzle table values beyond 1..m and B: they act as
+multipliers and as chain starts, never as remainders, and leave the search heuristic unchanged.
 """
 
 from __future__ import annotations
@@ -61,18 +63,24 @@ def plan_peak(plan: Plan) -> int:
 
 
 class MixedRadix:
-    """Mixed-radix planner over the digit table 1..m and base B (balanced: 2m, plain: m + 1)."""
+    """Mixed-radix planner over the digit table 1..m and base B (balanced: 2m, plain: m + 1),
+    plus optional extra table values (multipliers and start values of a chain, see table.py)."""
 
-    def __init__(self, m: int, balanced: bool, limit: int, budget: int = BUDGET, weight: float = WEIGHT):
+    def __init__(self, m: int, balanced: bool, limit: int, budget: int = BUDGET, weight: float = WEIGHT,
+                 extras=frozenset()):
         self.m, self.balanced, self.limit = m, balanced, limit
         self.B = 2 * m if balanced else m + 1
         self.budget, self.weight = budget, weight
-        self.known = frozenset(range(1, m + 1)) | {self.B}
+        base = frozenset(range(1, m + 1)) | {self.B}
+        # The heuristic is set by the digit table alone: extras (issue #8, mostly large
+        # multipliers) would inflate log2(max multiplier) and turn the search into BFS.
+        self._lm = math.log2(max(m, 1))
+        self._lx = math.log2(max(x for x in base if x >= 2))
+        self.extras = frozenset(extras) - base
+        self.known = base | self.extras
         self.mults = sorted(x for x in self.known if x >= 2)
         self.rems = frozenset(range(1, m + 1))
         self.kmax = max(self.known)
-        self._lm = math.log2(max(m, 1))
-        self._lx = math.log2(max(self.mults))
         self._plans: dict[int, Plan | None] = {}
 
     # ------------------------------------------------------------ Horner incumbent
@@ -186,9 +194,29 @@ def emit_plan(b: ProgramBuilder, plan: Plan, reg_of, dest: int) -> None:
 # ---------------------------------------------------------------- standalone solver
 
 
-def _build(puzzle: Puzzle, m: int, balanced: bool, mr: MixedRadix) -> Program | None:
+def _emit_targets(b: ProgramBuilder, mr: MixedRadix, reg_of, one: int, acc: int) -> None:
+    """Every remaining target with its mixed-radix plan into acc; double-and-add if it does not fit."""
+    for t in sorted(b.remaining):
+        if t not in b.remaining:
+            continue
+        plan = mr.plan(t)
+        cp = b.checkpoint()
+        try:
+            if plan is None:
+                raise IllegalStep("no plan within value_limit")
+            emit_plan(b, plan, reg_of, acc)
+        except IllegalStep:
+            b.rollback(cp)
+            _double_and_add(b, t, one, acc)
+        b.remaining.discard(t)
+
+
+def _build(puzzle: Puzzle, m: int, balanced: bool, mr: MixedRadix, spec=None) -> Program | None:
     """Baseline register layout (digits r0..r(m-1), base r(m), accumulator r(m+1)), every target
-    built with its mixed-radix plan; double-and-add if the plan does not fit."""
+    built with its mixed-radix plan; double-and-add if the plan does not fit. A TableSpec with
+    extras (table.py) uses _build_table instead."""
+    if spec is not None and spec.extras:
+        return _build_table(puzzle, spec, mr)
     nreg, limit = puzzle.registers, puzzle.value_limit
     base = mr.B
     if m + 2 > nreg or m > limit or base > limit:
@@ -203,28 +231,49 @@ def _build(puzzle: Puzzle, m: int, balanced: bool, mr: MixedRadix) -> Program | 
         b.emit("+", m - 1, m - 1 if balanced else 0, base_reg)
         reg_of = {k: k - 1 for k in range(1, m + 1)}
         reg_of[base] = base_reg
-        for t in sorted(b.remaining):
-            if t not in b.remaining:
-                continue
-            plan = mr.plan(t)
-            cp = b.checkpoint()
-            try:
-                if plan is None:
-                    raise IllegalStep("no plan within value_limit")
-                emit_plan(b, plan, reg_of, acc)
-            except IllegalStep:
-                b.rollback(cp)
-                _double_and_add(b, t, 0, acc)
-            b.remaining.discard(t)
+        _emit_targets(b, mr, reg_of, 0, acc)
     except IllegalStep:
         return None
     return b.program
 
 
+def _build_table(puzzle: Puzzle, spec, mr: MixedRadix) -> Program | None:
+    """Like _build, but the table also holds spec.extras: kept starting values stay in their
+    registers, everything else (digits, base, built extras, accumulator) fills the others."""
+    from .table import emit_extras, start_regs
+
+    if (mr.m, mr.balanced, mr.extras) != (spec.m, spec.balanced, spec.values):
+        raise ValueError("mixed-radix planner built for another table")
+    m, nreg, starts = spec.m, puzzle.registers, puzzle.starting_values
+    keep = start_regs(puzzle, spec)
+    if m + 2 + len(spec.extras) > nreg or spec.B > puzzle.value_limit:
+        return None
+    b = ProgramBuilder(puzzle)
+    one = starts.index(1) if 1 in starts else None
+    free = iter([r for r in range(nreg) if r not in keep.values() and r != one])
+    try:
+        if one is None:
+            one = next(free)
+            b.emit("/", 0, 0, one)
+        reg_of = {1: one}
+        for k in range(2, m + 1):
+            reg_of[k] = next(free)
+            b.emit("+", reg_of[k - 1], one, reg_of[k])
+        reg_of[spec.B] = next(free)
+        b.emit("+", reg_of[m], reg_of[m] if spec.balanced else one, reg_of[spec.B])
+        reg_of.update(keep)
+        emit_extras(b, spec, reg_of, free)
+        _emit_targets(b, mr, reg_of, one, next(free))
+    except (IllegalStep, StopIteration):
+        return None
+    return b.program
+
+
 def solve_mixed(puzzle: Puzzle, max_m: int | None = None, refine: int = 4,
-                budget: int = BUDGET, weight: float = WEIGHT) -> Program:
+                budget: int = BUDGET, weight: float = WEIGHT, tables: int | None = None) -> Program:
     """Rank every table size m and digit mode by its Horner program length (cheap), rebuild the
-    best `refine` configurations with mixed-radix plans and keep the shortest program overall."""
+    best `refine` configurations with mixed-radix plans and keep the shortest program overall.
+    Then (issue #8) rebuild the `tables` best per-puzzle tables with extras (table.rank_tables)."""
     top = min(puzzle.registers - 2, max_m or puzzle.registers)
     ranked = []
     for m in range(1, top + 1):
@@ -239,6 +288,14 @@ def solve_mixed(puzzle: Puzzle, max_m: int | None = None, refine: int = 4,
     for _, m, plain, _ in ranked[:refine]:
         mr = MixedRadix(m, not plain, puzzle.value_limit, budget, weight)
         prog = _build(puzzle, m, not plain, mr)
+        if prog is not None and len(prog) < len(best):
+            best = prog
+    from .table import TABLES, rank_tables
+
+    ms = [m for _, m, _, _ in ranked[:refine]]
+    for spec in rank_tables(puzzle, ms, not ranked[0][2], reserve=1,
+                            top=TABLES if tables is None else tables, max_m=top):
+        prog = _build_table(puzzle, spec, spec.planner(puzzle.value_limit, budget))
         if prog is not None and len(prog) < len(best):
             best = prog
     return best
