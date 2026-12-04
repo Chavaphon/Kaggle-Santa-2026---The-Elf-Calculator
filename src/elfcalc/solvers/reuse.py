@@ -36,7 +36,15 @@ Target order:
              building blocks for later ones
 
 Like the baseline, every table size m and both digit modes are tried, here also with every
-target order, and the shortest program is kept. ``constructions=V2`` reproduces reuse v2.
+target order, and the shortest program is kept. ``constructions=V2`` reproduces reuse v2,
+``V3`` reuse v3.
+
+v4 (``V4``, issue #7) adds "mixed": from-scratch builds use mixed-radix plans (solvers/mixed.py,
+t = q·x ± r over the table registers) instead of fixed-base Horner. The search is too slow for
+the whole sweep, so the `refine` best (m, mode) configurations of the Horner sweep are rebuilt
+with it and the shortest program of both phases is kept. Mixed radix gains most with big tables
+(more multipliers), so v4 also sweeps "wide" tables that overwrite the starting values and leave
+as little as one pool register.
 """
 
 from __future__ import annotations
@@ -49,22 +57,31 @@ from ..puzzle import Puzzle
 from ..submission import Program
 from .baseline import _digits
 from .hidden import Plan, mine_plan
+from .mixed import MixedRadix, emit_plan
 
 MIN_POOL = 4  # one construction protects up to 3 pool registers and needs one more to write
+WIDE_MIN_POOL = 1  # wide tables: constructions that run out of pool roll back; scratch needs one
 ORDERS = ("sorted", "greedy")
 V2 = frozenset({"delta", "mul", "div"})
 V3 = V2 | {"scale", "sum", "two_step", "hidden"}
+V4 = V3 | {"mixed"}
+REFINE = 4  # (m, mode) configurations rebuilt with mixed-radix scratch plans
 INNER_OP = {"scale": "*", "product": "*", "sum": "+", "diff": "-"}  # two-step hidden value h
 
 
 class _Build:
     def __init__(self, puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted",
-                 constructions=V2, plan: Plan | None = None):
+                 constructions=V2, plan: Plan | None = None, mixed: MixedRadix | None = None,
+                 overwrite_starts: bool = False):
         if order not in ORDERS:
             raise ValueError(f"unknown target order {order!r}")
         self.m, self.balanced, self.order = m, balanced, order
+        self.overwrite_starts = overwrite_starts
         self.kinds = frozenset(constructions)
         self.plan = plan or Plan()
+        self.mixed = mixed if "mixed" in self.kinds else None
+        if self.mixed is not None and (self.mixed.m, self.mixed.balanced) != (m, balanced):
+            raise ValueError("mixed-radix planner built for another table")
         self.B = 2 * m if balanced else m + 1
         self.b = ProgramBuilder(puzzle)
         self.lru: OrderedDict[int, None] = OrderedDict()  # pool registers, least recent first
@@ -75,10 +92,12 @@ class _Build:
     def setup(self) -> None:
         b, m = self.b, self.m
         starts = list(self.b.puzzle.starting_values)
-        free = iter(range(len(starts), len(b.regs)))
-        if 1 in starts:
-            one = starts.index(1)
-        else:
+        one = starts.index(1) if 1 in starts else None
+        order = list(range(len(starts), len(b.regs)))
+        if self.overwrite_starts:  # table too big to fit beside the starts: reuse their registers
+            order += [r for r in reversed(range(len(starts))) if r != one]
+        free = iter(order)
+        if one is None:
             one = next(free)
             b.emit("/", 0, 0, one)
         self.digit = [None, one]  # digit[k] = register holding k
@@ -89,6 +108,7 @@ class _Build:
         self.base = next(free)
         b.emit("+", self.digit[m], self.digit[m] if self.balanced else one, self.base)
         pinned = set(self.digit[1:]) | {self.base}
+        self.table_reg = {k: r for k, r in enumerate(self.digit) if k} | {self.B: self.base}
         self.lru = OrderedDict.fromkeys(r for r in range(len(b.regs)) if r not in pinned)
 
     def known(self) -> dict[int, int]:
@@ -130,7 +150,18 @@ class _Build:
             self._cost[v] = c
         return c
 
+    def scratch_cost(self, v: int) -> float:
+        """From-scratch cost: the mixed-radix plan when enabled, else Horner."""
+        return self.horner_cost(v) if self.mixed is None else self.mixed.cost(v)
+
     def horner(self, v: int, dest: int) -> None:
+        """Build v from scratch into dest (mixed-radix plan when enabled, else Horner)."""
+        if self.mixed is not None:
+            p = self.mixed.plan(v)
+            if p is None:
+                raise IllegalStep(f"no from-scratch plan for {v} within value_limit")
+            emit_plan(self.b, p, self.table_reg, dest)
+            return
         b, base = self.b, self.base
         ds = _digits(v, self.B, self.m, self.balanced)
         cur = None
@@ -168,7 +199,7 @@ class _Build:
     def gen(self, t: int, K: dict[int, int], Ks: list[int], allow_hidden: bool = True):
         """Yield (cost, priority, candidate) for every priced construction of t."""
         kinds, hc = self.kinds, self.horner_cost
-        scratch = hc(t)
+        scratch = self.scratch_cost(t)
         yield scratch, 0, ("scratch",)
         tb = t.bit_length()
         scale = "scale" in kinds
@@ -354,31 +385,58 @@ class _Build:
 
 
 def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constructions=V2,
-           plan: Plan | None = None) -> Program | None:
+           plan: Plan | None = None, mixed: MixedRadix | None = None,
+           wide: bool = False) -> Program | None:
+    """One build. With `wide`, a table too big to fit beside the starting values overwrites
+    their registers and may leave as little as WIDE_MIN_POOL pool registers (the standalone
+    mixed layout does the same); smaller tables keep the starting values."""
     starts, limit = puzzle.starting_values, puzzle.value_limit
     base = 2 * m if balanced else m + 1
     table_regs = m - (1 in starts)
-    if len(starts) + table_regs + 1 + MIN_POOL > puzzle.registers or base > limit:
+    overwrite = len(starts) + table_regs + 1 + MIN_POOL > puzzle.registers
+    if base > limit or (overwrite and (not wide or table_regs + 1 + WIDE_MIN_POOL > puzzle.registers)):
         return None
+    if "mixed" in constructions and mixed is None:
+        mixed = MixedRadix(m, balanced, limit)
     try:
-        return _Build(puzzle, m, balanced, order, constructions, plan).run()
+        return _Build(puzzle, m, balanced, order, constructions, plan, mixed, overwrite).run()
     except IllegalStep:
         return None
 
 
-def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constructions=V3) -> Program:
+def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constructions=V4,
+                refine: int = REFINE) -> Program:
     """Return the shortest reuse-aware program over all table sizes m, both digit modes and
-    the given target orders. ``constructions=V2`` reproduces reuse v2 ("sorted" alone: v1)."""
+    the given target orders. ``constructions=V3`` reproduces reuse v3, ``V2`` reuse v2
+    ("sorted" alone: v1).
+
+    With "mixed" the sweep runs twice: first with Horner scratch builds, then the `refine` best (m, mode) configurations are rebuilt with
+    mixed-radix scratch plans. The shortest program of both phases is kept. Both phases also
+    sweep tables too big to sit beside the starting values (they overwrite them, see _build)."""
     kinds = frozenset(constructions)
-    if not kinds <= V3 or not V2 <= kinds:
-        raise ValueError(f"constructions must include {sorted(V2)} and be within {sorted(V3)}")
+    if not kinds <= V4 or not V2 <= kinds:
+        raise ValueError(f"constructions must include {sorted(V2)} and be within {sorted(V4)}")
     plan = mine_plan(puzzle) if kinds & {"two_step", "hidden"} else None
+    wide = "mixed" in kinds  # v4 also sweeps tables that overwrite the starting values
     best: Program | None = None
+    per_config: dict[tuple[int, bool], int] = {}
     top = min(puzzle.registers, max_m or puzzle.registers)
     for m in range(1, top + 1):
         for balanced in (True, False):
             for order in orders:
-                prog = _build(puzzle, m, balanced, order, kinds, plan)
+                prog = _build(puzzle, m, balanced, order, kinds - {"mixed"}, plan, wide=wide)
+                if prog is None:
+                    continue
+                key = (m, balanced)
+                per_config[key] = min(per_config.get(key, len(prog)), len(prog))
+                if best is None or len(prog) < len(best):
+                    best = prog
+    if "mixed" in kinds:
+        ranked = sorted(per_config, key=lambda k: (per_config[k], k[0], not k[1]))
+        for m, balanced in ranked[:refine]:
+            mixed = MixedRadix(m, balanced, puzzle.value_limit)  # shared by both orders
+            for order in orders:
+                prog = _build(puzzle, m, balanced, order, kinds, plan, mixed, wide)
                 if prog is not None and (best is None or len(prog) < len(best)):
                     best = prog
     if best is None:
