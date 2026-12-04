@@ -91,7 +91,7 @@ The scripts also run without installing (they add `src/` to the path).
 | best v4 (merge of all of the above) | 250,158 | 250,158 (2026-12-04) | 9.30× |
 | mixed + tables (standalone, per-puzzle tables) | 232,881 | – | 8.66× |
 | reuse v5 (+ per-puzzle tables) | 222,293 | – | 8.26× |
-| best (merge of all of the above) | 221,642 | – | 8.24× |
+| best (merge of all of the above) | 221,642 | 221,642 (2026-12-04) | 8.24× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
