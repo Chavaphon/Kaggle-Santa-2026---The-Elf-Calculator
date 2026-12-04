@@ -85,7 +85,7 @@ The scripts also run without installing (they add `src/` to the path).
 | reuse v3 (+ sums, built multipliers, two-step, hidden shared factors) | 267,767 | 267,767 (2026-12-03) | 9.95× |
 | mixed (standalone mixed radix, no reuse) | 270,029 | – | 10.0× |
 | reuse v4 (+ mixed-radix scratch builds, wide tables) | 250,911 | – | 9.33× |
-| best (merge of all of the above) | 250,158 | – | 9.30× |
+| best (merge of all of the above) | 250,158 | 250,158 (2026-12-04) | 9.30× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
