@@ -32,12 +32,14 @@ src/elfcalc/
                       and the standalone mixed solver
   solvers/table.py    per-puzzle table selection: extra table values (kept starts, s·B, s², B·k),
                       ranked with a cheap planner
+  solvers/exact.py    exact BFS over sets of held values: provably minimal programs for tiny puzzles
   solvers/hidden.py   per-puzzle detection of hidden values / two-step witnesses for reuse v3
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
   solve_reuse.py      same for the reuse solver (-> submissions/reuse.csv)
   solve_mixed.py      same for the standalone mixed-radix solver (-> submissions/mixed.csv)
+  solve_exact.py      exact solver; writes only the puzzles it solves (-> submissions/exact.csv)
   score.py            validate a submission and print score and bits/instr (+ per-family on practice)
   merge.py            keep the shortest valid program per puzzle across CSVs
 tests/                pytest suite (rules edge cases, randomized solver validity checks)
@@ -55,6 +57,7 @@ python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
 python scripts/solve_reuse.py                       # -> submissions/reuse.csv (~25 min, see below)
 python scripts/solve_mixed.py                       # -> submissions/mixed.csv (standalone mixed radix)
+python scripts/solve_exact.py                       # -> submissions/exact.csv (tiny puzzles only, ~3 min)
 python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
 ```
@@ -91,7 +94,8 @@ The scripts also run without installing (they add `src/` to the path).
 | best v4 (merge of all of the above) | 250,158 | 250,158 (2026-12-04) | 9.30× |
 | mixed + tables (standalone, per-puzzle tables) | 232,881 | – | 8.66× |
 | reuse v5 (+ per-puzzle tables) | 222,293 | – | 8.26× |
-| best (merge of all of the above) | 221,642 | 221,642 (2026-12-04) | 8.24× |
+| best v5 (merge of all of the above) | 221,642 | 221,642 (2026-12-04) | 8.24× |
+| best (+ exact optima for the 16 tiny puzzles) | 221,634 | – | 8.24× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -103,7 +107,7 @@ uvx --with six kaggle competitions submissions santa-2026
 ```
 
 Practice set (200 puzzles): baseline 64,758, reuse v1 59,795, reuse v2 58,790, reuse v3 54,799, mixed 54,633,
-reuse v4 51,247, mixed + tables 47,085, reuse v5 45,233, vs. lower bound 5,288. The
+reuse v4 51,247, mixed + tables 47,085, reuse v5 45,233, reuse v5 + exact 45,221, vs. lower bound 5,288. The
 `lower_bound` is loose (one instruction per missing target); real optima are higher.
 
 Practice instructions per missing target (`score.py` ratio, tiers pooled):
@@ -115,6 +119,8 @@ Practice instructions per missing target (`score.py` ratio, tiers pooled):
 | multiplicative | 7.6 | 6.84 | −10.2% | 6.76 | −1.2% | 6.00 | −11.2% | 6.47 | 5.83 | −2.8% | 5.72 | 5.48 | −6.1% |
 | shared | 11.5 | 9.96 | −13.6% | 9.72 | −2.4% | 8.58 | −11.8% | 9.63 | 8.09 | −5.7% | 8.36 | 7.43 | −8.2% |
 | tiny | 2.2 | 1.72 | −20.5% | 1.72 | 0.0% | 1.72 | 0.0% | 2.17 | 1.72 | 0.0% | 1.86 | 1.72 | 0.0% |
+
+`tiny` with the exact solver: **1.39** (proven optimal, −19% vs. v5).
 
 Bits per instruction (`score.py`: Σ log2(t) over missing targets / instructions) on practice
 `independent`: baseline 3.16, reuse v3 3.43, mixed 3.72, reuse v4 3.69, mixed + tables 4.40, reuse v5 4.37.
@@ -148,6 +154,17 @@ Reuse v5 keeps every v4 build, so it is never longer than v4 (practice: shorter 
 longer). `--v4` reproduces v4 (practice 51,247 exactly). The standalone solver with tables beats v5 on 37 practice puzzles.
 Scored: v5 is shorter than v4 on 876 of 1,000 puzzles, never longer. The standalone solver with tables wins 188
 in the merge. Practice v5 ~5.5 min (v4 ~3.5 min), scored v5 ~25 min, standalone ~14 min.
+
+Exact solver (issue #9, `solvers/exact.py`). With `len(starting_values) + L ≤ registers`, any
+length-L program can be rewritten so that each instruction writes a fresh register. The set of held values then only
+grows, so the search state is just that set, and each move adds one new value. A layered BFS finds the
+first layer that holds every target, so its answer is minimal over all programs. Pruning: commutative `+`/`*` only
+for a ≤ b, no results that are already held, sets merge reordered instructions, and missing-target count is an
+admissible depth bound. The solver gives up (returns `None`) after a time budget (10 s) or 300,000 states.
+It solves all 16 scored puzzles with `value_limit` ≤ 16 in milliseconds: 65 → 57 instructions, shorter on 7.
+On practice, all 16 `tiny`: 62 → 50. The next smallest scored puzzle has limit 7,571 and needs ~33
+instructions, far out of reach, so every other puzzle gives up (~3 s each, scored run ~3 min on 16 cores).
+`tests/test_exact.py` checks the set abstraction against a register-level brute force with overwrites.
 
 Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
 Reuse v2 keeps the shorter of sorted and greedy order, so it is never worse than v1 (shorter on
