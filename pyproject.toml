@@ -11,7 +11,7 @@ dependencies = []  # core tooling is stdlib-only
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
-fast = ["numpy>=1.24", "numba>=0.59"]
+fast = ["numpy>=2", "numba>=0.68"]  # JIT kernels (src/elfcalc/_jit.py); ELFCALC_JIT=0 turns them off
 nb = ["ipykernel>=6", "nbconvert>=7"]
 
 [tool.setuptools.packages.find]

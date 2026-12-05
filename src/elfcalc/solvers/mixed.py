@@ -26,6 +26,7 @@ from __future__ import annotations
 import heapq
 import math
 
+from .. import _jit
 from ..builder import IllegalStep, ProgramBuilder
 from ..puzzle import Puzzle
 from ..submission import Program
@@ -82,6 +83,7 @@ class MixedRadix:
         self.rems = frozenset(range(1, m + 1))
         self.kmax = max(self.known)
         self._plans: dict[int, Plan | None] = {}
+        self._arrays = None  # (known as int_set, sorted mults) for the numba kernel (issue #10)
 
     # ------------------------------------------------------------ Horner incumbent
 
@@ -108,6 +110,8 @@ class MixedRadix:
         inc = self.horner_plan(v)
         best_plan = inc if plan_peak(inc) <= limit else None
         UB = plan_cost(inc) if best_plan is not None else math.inf
+        if _jit.usable(limit) and v < _jit.LIMIT:
+            return self._search_jit(v, best_plan, UB)
 
         # came[q] = (parent, step): parent = q·x + s·r, cheapest g found so far
         g_of: dict[int, int] = {v: 0}
@@ -165,6 +169,17 @@ class MixedRadix:
                     came[c] = (q, (x, s, r))
                     heapq.heappush(pq, (ng + w * h(c), ng, c))
         return best_plan
+
+    def _search_jit(self, v: int, incumbent: Plan | None, UB: float) -> Plan | None:
+        """_search through the numba kernel (_jit.mixed_search), same result."""
+        if self._arrays is None:
+            self._arrays = _jit.int_set(self.known), _jit.int_array(self.mults)
+        found, q0, steps = _jit.mixed_search(
+            v, *self._arrays, self.m, self.kmax, self.limit, self.budget,
+            float(self.weight), self._lm, self._lx, _jit.NONE if math.isinf(UB) else UB)
+        if not found:
+            return incumbent
+        return int(q0), tuple((int(x), int(s), int(r)) for x, s, r in steps.tolist())
 
     def plan(self, v: int) -> Plan | None:
         """Shortest chain found for v, or None if neither search nor Horner stays within the limit."""

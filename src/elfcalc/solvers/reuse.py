@@ -54,8 +54,10 @@ are built in full; the shortest program of all phases is kept, so v5 is never lo
 
 from __future__ import annotations
 
+import heapq
 from collections import OrderedDict
 
+from .. import _jit
 from ..analysis.structure import _nearest
 from ..builder import IllegalStep, ProgramBuilder
 from ..puzzle import Puzzle
@@ -74,6 +76,19 @@ V4 = V3 | {"mixed"}
 V5 = V4 | {"tables"}
 REFINE = 4  # (m, mode) configurations rebuilt with mixed-radix scratch plans
 INNER_OP = {"scale": "*", "product": "*", "sum": "+", "diff": "-"}  # two-step hidden value h
+
+
+def _core_rows(rows):
+    """(cost, priority, candidate) for the rows of _jit.core_candidates."""
+    for cost, prio, a, b, c, d in rows.tolist():
+        if prio == 1:
+            yield cost, 1, ("delta", a, b)
+        elif prio == 2:
+            yield cost, 2, ("mul", a, b, c)
+        elif prio == 3:
+            yield cost, 3, ("div", a, b)
+        else:
+            yield cost, 4, ("sum", a, b, c, d)
 
 
 class _Build:
@@ -97,6 +112,10 @@ class _Build:
         self.b = ProgramBuilder(puzzle)
         self.lru: OrderedDict[int, None] = OrderedDict()  # pool registers, least recent first
         self._cost: dict[int, int] = {}
+        self._jit = _jit.usable(puzzle.value_limit)  # numba pricing kernel (issue #10)
+        self._ks: tuple[list[int] | None, object] = (None, None)  # (Ks, Ks as int64 array)
+        self._hc = _jit.hc_cache(m, balanced) if _jit.AVAILABLE else None  # horner_cost memo of the kernels
+        self._memo: tuple[list[int] | None, dict] = (None, {})  # (Ks, {h: est_cost without hidden})
 
     # ------------------------------------------------------------ setup / registers
 
@@ -211,9 +230,14 @@ class _Build:
 
     def gen(self, t: int, K: dict[int, int], Ks: list[int], allow_hidden: bool = True):
         """Yield (cost, priority, candidate) for every priced construction of t."""
-        kinds, hc = self.kinds, self.horner_cost
         scratch = self.scratch_cost(t)
         yield scratch, 0, ("scratch",)
+        yield from self._gen_core(t, K, Ks, scratch)
+        yield from self._gen_extra(t, K, Ks, scratch, allow_hidden)
+
+    def _gen_core(self, t: int, K: dict[int, int], Ks: list[int], scratch: float):
+        """delta / mul / div / sum constructions (priced in bulk by _jit.price_core)."""
+        kinds, hc = self.kinds, self.horner_cost
         tb = t.bit_length()
         scale = "scale" in kinds
         for u in K:
@@ -251,6 +275,11 @@ class _Build:
                 cost = 1 + self.tail(r, K)
                 if cost < scratch:
                     yield cost, 4, ("sum", u, v, sign, r)
+
+    def _gen_extra(self, t: int, K: dict[int, int], Ks: list[int], scratch: float,
+                   allow_hidden: bool):
+        """two_step / hidden constructions (mined per puzzle, few per target)."""
+        kinds = self.kinds
         if "two_step" in kinds:  # t = h ± w + r  or  w - h + r, h one step from known values
             for w in self.plan.two_steps.get(t, ()):
                 if w.u in K:
@@ -278,9 +307,29 @@ class _Build:
 
     def candidates(self, t: int, K: dict[int, int], Ks: list[int] | None = None,
                    allow_hidden: bool = True) -> list[tuple]:
+        return list(self.iter_candidates(t, K, Ks, allow_hidden))
+
+    def iter_candidates(self, t: int, K: dict[int, int], Ks: list[int] | None = None,
+                        allow_hidden: bool = True):
+        """Priced constructions of t, cheapest first (stable by (cost, priority) in gen order).
+        With the numba kernel the delta/mul/div/sum part comes presorted and is turned into
+        tuples lazily: build_value usually stops at the first or second."""
         if Ks is None:
             Ks = sorted(K)
-        return sorted(self.gen(t, K, Ks, allow_hidden), key=lambda c: (c[0], c[1]))
+        key = lambda c: (c[0], c[1])  # noqa: E731
+        if not self._jit:
+            return iter(sorted(self.gen(t, K, Ks, allow_hidden), key=key))
+        np = _jit.np
+        if self._ks[0] is not Ks:
+            self._ks = (Ks, np.array(Ks, dtype=np.int64))
+        scratch = self.scratch_cost(t)
+        rows = _jit.core_candidates(t, scratch, np.array(list(K), dtype=np.int64), self._ks[1],
+                                    self.B, self.m, self.balanced,
+                                    "scale" in self.kinds, "sum" in self.kinds, self._hc)
+        extra = sorted(self._gen_extra(t, K, Ks, scratch, allow_hidden), key=key)
+        # Priorities differ between the three groups (scratch 0, core 1-4, extra 5-6), so no
+        # two groups tie on the key and merging them equals the stable sort of gen().
+        return heapq.merge([(scratch, 0, ("scratch",))], _core_rows(rows), extra, key=key)
 
     def operands(self, vals, K: dict[int, int]) -> tuple[list[int], set[int]]:
         """Registers holding vals, building unknown ones from scratch into fresh pool registers.
@@ -355,6 +404,17 @@ class _Build:
         """Cheapest priced construction of t (what candidates() would try first)."""
         if Ks is None:
             Ks = sorted(K)
+        if self._jit:
+            if allow_hidden:
+                return self.est_costs([t], K, Ks, True)[0]
+            # Without hidden constructions the cost depends on the known values alone, and
+            # every member of a hidden group asks for the same h: memo per Ks (same K).
+            if self._memo[0] is not Ks:
+                self._memo = (Ks, {})
+            c = self._memo[1].get(t)
+            if c is None:
+                c = self._memo[1][t] = self.est_costs([t], K, Ks, False)[0]
+            return c
         best = float("inf")
         for c, _, _ in self.gen(t, K, Ks, allow_hidden):
             if c < best:
@@ -363,11 +423,30 @@ class _Build:
                     break
         return best
 
+    def est_costs(self, ts: list[int], K: dict[int, int], Ks: list[int],
+                  allow_hidden: bool = True) -> list[float]:
+        """est_cost for every t in ts, with the numba kernel for the scratch/delta/mul/div/sum
+        part (one call) and Python for two_step/hidden. Same values as est_cost."""
+        np = _jit.np
+        if self._ks[0] is not Ks:
+            self._ks = (Ks, np.array(Ks, dtype=np.int64))
+        scratch = [self.scratch_cost(t) for t in ts]
+        core = _jit.price_core(np.array(ts, dtype=np.int64), np.array(scratch, dtype=np.float64),
+                               self._ks[1], self.B, self.m, self.balanced,
+                               "scale" in self.kinds, "sum" in self.kinds, self._hc).tolist()
+        two, hidden = self.plan.two_steps, self.plan.by_target
+        for i, t in enumerate(ts):
+            if t in two or (allow_hidden and t in hidden):
+                for c, _, _ in self._gen_extra(t, K, Ks, scratch[i], allow_hidden):
+                    if c < core[i]:
+                        core[i] = c
+        return core
+
     def build_value(self, v: int, allow_hidden: bool = True) -> None:
         """Put v in a register: cheapest legal candidate, double-and-add as the last resort."""
         b = self.b
         K = self.known()
-        for _, _, cand in self.candidates(v, K, allow_hidden=allow_hidden):
+        for _, _, cand in self.iter_candidates(v, K, allow_hidden=allow_hidden):
             cp, lru = b.checkpoint(), list(self.lru)
             try:
                 self.realize(v, cand, K)
@@ -393,7 +472,11 @@ class _Build:
             while b.remaining:
                 K = self.known()
                 Ks = sorted(K)
-                self.build_target(min(b.remaining, key=lambda t: (self.est_cost(t, K, Ks), t)))
+                if self._jit:  # one kernel call prices every remaining target
+                    ts = list(b.remaining)
+                    self.build_target(min(zip(self.est_costs(ts, K, Ks), ts))[1])
+                else:
+                    self.build_target(min(b.remaining, key=lambda t: (self.est_cost(t, K, Ks), t)))
         return b.program
 
 

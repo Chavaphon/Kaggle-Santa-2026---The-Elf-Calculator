@@ -35,6 +35,7 @@ src/elfcalc/
   solvers/exact.py    exact BFS over sets of held values: provably minimal programs for tiny puzzles
   solvers/hidden.py   per-puzzle detection of hidden values / two-step witnesses for reuse v3
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
+  _jit.py             optional Numba kernels for the mixed-radix search and reuse pricing (same results)
 scripts/
   solve_baseline.py   solve all puzzles (multiprocessing), validate, write CSV
   solve_reuse.py      same for the reuse solver (-> submissions/reuse.csv)
@@ -51,7 +52,7 @@ submissions/          generated CSVs (git-ignored)
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"                             # add ,fast for numpy/numba later
+pip install -e ".[dev,fast]"                        # fast = numpy + numba: ~14x faster solvers
 
 python -m pytest
 python scripts/solve_baseline.py                    # -> submissions/baseline.csv
@@ -67,7 +68,7 @@ python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissi
 ```powershell
 py -m venv .venv
 .venv\Scripts\Activate.ps1                          # cmd.exe: .venv\Scripts\activate.bat
-python -m pip install -e ".[dev]"                   # inside the venv, `python` resolves
+python -m pip install -e ".[dev,fast]"              # inside the venv, `python` resolves
 
 python -m pytest
 python scripts/solve_baseline.py
@@ -166,6 +167,30 @@ On practice, all 16 `tiny`: 62 → 50. The next smallest scored puzzle has limit
 instructions, far out of reach, so every other puzzle gives up (~3 s each, scored run ~3 min on 16 cores).
 `tests/test_exact.py` checks the set abstraction against a register-level brute force with overwrites.
 
+Numba kernels (issue #10, `src/elfcalc/_jit.py`). Profile of reuse v5 (cProfile, 8 practice puzzles):
+~40% in `MixedRadix._search`, ~50% in reuse pricing (`_Build.gen` without the search: `horner_cost`,
+`_nearest`, the delta/mul/sum loops, run for every remaining target at every greedy step), the rest
+in program building. Both are ported to Numba: `mixed_search` (the search), `price_core` (cheapest
+scratch/delta/mul/div/sum cost of many targets in one call; two-step and hidden stay in Python) and
+`core_candidates` (the same constructions as a presorted list, turned into tuples lazily).
+Numba over C++: numba 0.68 ships wheels for Python 3.14 on Windows (no 3.12 venv needed), there is no
+compiler to install, and the pure-Python code stays as the reference. Values fit int64 (`value_limit` ≤ 2^60;
+the kernels are skipped above 2^61). The kernels are exact ports: `tests/test_jit.py` compares plans,
+prices, candidate lists and whole programs with the Python path, and on practice both paths give
+the same program for every puzzle (reuse v5 45,233, mixed + tables 47,085; reuse CSVs byte-identical). `ELFCALC_JIT=0` switches the kernels off.
+
+| practice, 16 cores, one puzzle per task | Python | Numba | speedup |
+|---|---:|---:|---:|
+| reuse v5 (`solve_reuse`) | 244.6 s | 18.0 s | 13.6× |
+| mixed + tables (`solve_mixed`) | 145.4 s | 8.3 s | 17.6× |
+
+Beyond the port (all exact): hash sets for membership, a `horner_cost` memo per (m, mode),
+pricing stops once a target costs 1, and near the incumbent the search skips multipliers whose
+children are all pruned. The first run after a change to `_jit.py` compiles the kernels (~10 s
+per worker); later runs load them from `__pycache__`. `scripts/solve_reuse.py` on practice as is
+(`Pool.map(chunksize=8)`): 376.7 s → 25.8 s (14.6×). One puzzle per task alone would take the Python
+run from 377 s to 245 s.
+
 Reuse v1 is never worse than the baseline on any scored puzzle (shorter on 992 of 1,000).
 Reuse v2 keeps the shorter of sorted and greedy order, so it is never worse than v1 (shorter on
 847 of 1,000). Reuse v3 is never worse than v2 on any scored puzzle (shorter on 982 of 1,000).
@@ -207,4 +232,4 @@ hidden shared factors; skip `u·v + r`. Estimated reuse saving: 2–5% of total 
 Ideas worth exploring: reusing earlier targets/prefixes as building blocks for later ones
 (the `shared` family has near-duplicate targets), exploiting factor structure (`multiplicative`
 family), extra table values as remainders (not only multipliers), beam/A* search over short programs for small
-puzzles, and moving hot loops to Numba or C++ once a promising method is found.
+puzzles, and spending the Numba speedup on bigger search budgets (`mixed.BUDGET`, `--refine`, `--tables`).
