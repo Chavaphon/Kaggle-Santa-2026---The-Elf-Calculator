@@ -54,6 +54,7 @@ are built in full; the shortest program of all phases is kept, so v5 is never lo
 
 from __future__ import annotations
 
+import copy
 import heapq
 from collections import OrderedDict
 
@@ -116,6 +117,14 @@ class _Build:
         self._ks: tuple[list[int] | None, object] = (None, None)  # (Ks, Ks as int64 array)
         self._hc = _jit.hc_cache(m, balanced) if _jit.AVAILABLE else None  # horner_cost memo of the kernels
         self._memo: tuple[list[int] | None, dict] = (None, {})  # (Ks, {h: est_cost without hidden})
+
+    def fork(self) -> "_Build":
+        """Independent copy of the build state (program, registers, pool order) for beam search.
+        Caches and planners are pure and stay shared; _ks/_memo are keyed by the Ks object."""
+        new = copy.copy(self)
+        new.b = self.b.copy()
+        new.lru = OrderedDict(self.lru)
+        return new
 
     # ------------------------------------------------------------ setup / registers
 
@@ -462,8 +471,12 @@ class _Build:
             raise AssertionError(f"{self.b.puzzle.id}: construction did not produce {t}")
 
     def run(self) -> Program:
-        b = self.b
         self.setup()
+        return self.finish()
+
+    def finish(self) -> Program:
+        """Build every remaining target in this build's order (after setup())."""
+        b = self.b
         if self.order == "sorted":
             for t in sorted(b.remaining):
                 if t in b.remaining:
@@ -480,13 +493,14 @@ class _Build:
         return b.program
 
 
-def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constructions=V2,
-           plan: Plan | None = None, mixed: MixedRadix | None = None,
-           wide: bool = False, table: TableSpec | None = None) -> Program | None:
-    """One build. With `wide`, a table too big to fit beside the starting values overwrites
-    their registers and may leave as little as WIDE_MIN_POOL pool registers (the standalone
-    mixed layout does the same); smaller tables keep the starting values. `table` adds
-    per-puzzle extras (issue #8): kept starting values and built values, all pinned."""
+def _new_build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constructions=V2,
+               plan: Plan | None = None, mixed: MixedRadix | None = None,
+               wide: bool = False, table: TableSpec | None = None) -> _Build | None:
+    """A _Build with its table set up, or None if the layout does not fit. With `wide`, a table
+    too big to fit beside the starting values overwrites their registers and may leave as little
+    as WIDE_MIN_POOL pool registers (the standalone mixed layout does the same); smaller tables
+    keep the starting values. `table` adds per-puzzle extras (issue #8): kept starting values
+    and built values, all pinned."""
     starts, limit = puzzle.starting_values, puzzle.value_limit
     table = table or TableSpec(m, balanced)
     base = 2 * m if balanced else m + 1
@@ -497,29 +511,43 @@ def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constr
         return None
     if "mixed" in constructions and mixed is None:
         mixed = MixedRadix(m, balanced, limit, extras=table.values)
+    build = _Build(puzzle, m, balanced, order, constructions, plan, mixed, overwrite, table)
     try:
-        return _Build(puzzle, m, balanced, order, constructions, plan, mixed, overwrite, table).run()
+        build.setup()
+    except IllegalStep:
+        return None
+    return build
+
+
+def _build(puzzle: Puzzle, m: int, balanced: bool, order: str = "sorted", constructions=V2,
+           plan: Plan | None = None, mixed: MixedRadix | None = None,
+           wide: bool = False, table: TableSpec | None = None) -> Program | None:
+    """One build (see _new_build for the layout), or None if it does not fit."""
+    build = _new_build(puzzle, m, balanced, order, constructions, plan, mixed, wide, table)
+    if build is None:
+        return None
+    try:
+        return build.finish()
     except IllegalStep:
         return None
 
 
-def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constructions=V5,
-                refine: int = REFINE, tables: int = TABLES) -> Program:
-    """Return the shortest reuse-aware program over all table sizes m, both digit modes and
-    the given target orders. ``constructions=V3`` reproduces reuse v3, ``V2`` reuse v2
-    ("sorted" alone: v1).
-
-    With "mixed" the sweep runs twice: first with Horner scratch builds, then the `refine` best (m, mode) configurations are rebuilt with
-    mixed-radix scratch plans. The shortest program of both phases is kept. Both phases also
-    sweep tables too big to sit beside the starting values (they overwrite them, see _build).
-
-    With "tables" (v5, issue #8) the `tables` best per-puzzle tables with extras
-    (table.rank_tables, ranked around the refined configurations) are built as well."""
+def _check_kinds(constructions) -> frozenset:
     kinds = frozenset(constructions)
     if not kinds <= V5 or not V2 <= kinds or ("tables" in kinds and "mixed" not in kinds):
         raise ValueError(f"constructions must include {sorted(V2)} and be within {sorted(V5)}"
                          " (tables needs mixed)")
-    plan = mine_plan(puzzle) if kinds & {"two_step", "hidden"} else None
+    return kinds
+
+
+def ranked_configs(puzzle: Puzzle, plan: Plan | None = None, constructions=V5, orders=ORDERS,
+                   refine: int = REFINE, tables: int = TABLES, max_m: int | None = None
+                   ) -> tuple[Program | None, list[TableSpec]]:
+    """The Horner sweep of solve_reuse over every table size m, digit mode and order (mixed-radix
+    and per-puzzle tables off), and the configurations worth rebuilding with mixed radix: the
+    `refine` best (m, mode) as plain tables, then (with "tables") the `tables` best per-puzzle
+    tables of rank_tables. Returns (shortest sweep program or None, configurations in that order)."""
+    kinds = _check_kinds(constructions)
     wide = "mixed" in kinds  # v4 also sweeps tables that overwrite the starting values
     best: Program | None = None
     per_config: dict[tuple[int, bool], int] = {}
@@ -534,22 +562,38 @@ def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constru
                 per_config[key] = min(per_config.get(key, len(prog)), len(prog))
                 if best is None or len(prog) < len(best):
                     best = prog
+    configs: list[TableSpec] = []
     if "mixed" in kinds:
         ranked = sorted(per_config, key=lambda k: (per_config[k], k[0], not k[1]))
-        for m, balanced in ranked[:refine]:
-            mixed = MixedRadix(m, balanced, puzzle.value_limit)  # shared by both orders
-            for order in orders:
-                prog = _build(puzzle, m, balanced, order, kinds, plan, mixed, wide)
-                if prog is not None and (best is None or len(prog) < len(best)):
-                    best = prog
-    if "tables" in kinds and per_config:
-        top_m = [m for m, _ in ranked[:refine]]
-        for spec in rank_tables(puzzle, top_m, ranked[0][1], reserve=MIN_POOL, top=tables, max_m=top):
-            mixed = spec.planner(puzzle.value_limit)
-            for order in orders:
-                prog = _build(puzzle, spec.m, spec.balanced, order, kinds, plan, mixed, wide, spec)
-                if prog is not None and (best is None or len(prog) < len(best)):
-                    best = prog
+        configs += [TableSpec(m, balanced) for m, balanced in ranked[:refine]]
+        if "tables" in kinds and per_config:
+            top_m = [m for m, _ in ranked[:refine]]
+            configs += rank_tables(puzzle, top_m, ranked[0][1], reserve=MIN_POOL, top=tables, max_m=top)
+    return best, configs
+
+
+def solve_reuse(puzzle: Puzzle, max_m: int | None = None, orders=ORDERS, constructions=V5,
+                refine: int = REFINE, tables: int = TABLES) -> Program:
+    """Return the shortest reuse-aware program over all table sizes m, both digit modes and
+    the given target orders. ``constructions=V3`` reproduces reuse v3, ``V2`` reuse v2
+    ("sorted" alone: v1).
+
+    With "mixed" the sweep runs twice: first with Horner scratch builds, then the `refine` best (m, mode) configurations are rebuilt with
+    mixed-radix scratch plans. The shortest program of both phases is kept. Both phases also
+    sweep tables too big to sit beside the starting values (they overwrite them, see _build).
+
+    With "tables" (v5, issue #8) the `tables` best per-puzzle tables with extras
+    (table.rank_tables, ranked around the refined configurations) are built as well."""
+    kinds = _check_kinds(constructions)
+    plan = mine_plan(puzzle) if kinds & {"two_step", "hidden"} else None
+    best, configs = ranked_configs(puzzle, plan, kinds, orders, refine, tables, max_m)
+    wide = "mixed" in kinds  # v4 also sweeps tables that overwrite the starting values
+    for spec in configs:
+        mixed = spec.planner(puzzle.value_limit)  # shared by both orders
+        for order in orders:
+            prog = _build(puzzle, spec.m, spec.balanced, order, kinds, plan, mixed, wide, spec)
+            if prog is not None and (best is None or len(prog) < len(best)):
+                best = prog
     if best is None:
         raise RuntimeError(f"{puzzle.id}: reuse solver found no program")
     return best
