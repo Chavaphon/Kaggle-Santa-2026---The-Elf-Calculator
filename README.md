@@ -102,6 +102,7 @@ The scripts also run without installing (they add `src/` to the path).
 | reuse v5 (+ per-puzzle tables) | 222,293 | – | 8.26× |
 | best v5 (merge of all of the above) | 221,642 | 221,642 (2026-12-04) | 8.24× |
 | best (+ exact optima for the 16 tiny puzzles) | 221,634 | – | 8.24× |
+| best + long run (beam search, passes 0–1, ~3 h) | 218,133 | 218,133 (2026-12-05) | 8.11× |
 
 The local validator matches Kaggle's scorer exactly (baseline checked 2026-12-02).
 
@@ -271,6 +272,19 @@ At 120 s on 16 puzzles, 200,000 greedy saves 218 and 60,000 with the beam saves 
 multiplies the budget by 4 and only doubles the time. Practice run on 16 cores, starting from the
 practice best (45,078): 44,560 after pass 0 (3 min, `--seconds 20`), 44,375 after ~3 more minutes.
 The run was killed and resumed in between.
+
+Scored run on 16 cores (`--hours 3.8 --passes 2 -j 16`), starting from best 221,634. It took 2 h 58 min,
+stopped by `--passes`, with no errors.
+
+| pass | per puzzle | improved | saved | score after |
+|---:|---|---:|---:|---:|
+| 0 | 60 s, budget 20,000 | 682 / 995 | 2,759 | 218,875 |
+| 1 | 120 s, budget 80,000 | 251 / 995 | 742 | 218,133 |
+
+Pass 1 takes twice as long and saves about a quarter of what pass 0 saves. Pass 0 alone (~1 h) is the cheap
+part, so longer runs are worth more on the final solvers. Peak memory per worker, measured on
+one heavy puzzle: ~230 MB at budget 20,000, ~800 MB at the pass-3 budget (1.28 M). With 16 workers, pass 3
+can need ~13 GB.
 
 ## Notebooks
 
