@@ -34,6 +34,8 @@ src/elfcalc/
                       ranked with a cheap planner
   solvers/exact.py    exact BFS over sets of held values: provably minimal programs for tiny puzzles
   solvers/hidden.py   per-puzzle detection of hidden values / two-step witnesses for reuse v3
+  solvers/beam.py     beam search over the reuse target order with a big mixed-radix budget
+  longrun.py          long runs: passes over the puzzles, checkpoints, merge into the best CSV
   analysis/structure.py  relation miners (delta/scale/sum/product/two-step/hidden factor) + null model
   _jit.py             optional Numba kernels for the mixed-radix search and reuse pricing (same results)
 scripts/
@@ -43,9 +45,11 @@ scripts/
   solve_exact.py      exact solver; writes only the puzzles it solves (-> submissions/exact.csv)
   score.py            validate a submission and print score and bits/instr (+ per-family on practice)
   merge.py            keep the shortest valid program per puzzle across CSVs
+  long_run.py         resumable long-budget beam search run that keeps submissions/best.csv updated
 tests/                pytest suite (rules edge cases, randomized solver validity checks)
 notebooks/            exploration (01_structure_mining: hidden generator relations per family)
 submissions/          generated CSVs (git-ignored)
+runs/                 long-run state (git-ignored)
 ```
 
 ## Quick start
@@ -61,6 +65,7 @@ python scripts/solve_mixed.py                       # -> submissions/mixed.csv (
 python scripts/solve_exact.py                       # -> submissions/exact.csv (tiny puzzles only, ~3 min)
 python scripts/score.py submissions/reuse.csv
 python scripts/merge.py data/sample_submission.csv submissions/*.csv -o submissions/best.csv
+python scripts/long_run.py --hours 8                # improves submissions/best.csv in place, see below
 ```
 
 **Windows** (only the `py` launcher on PATH, no `python`):
@@ -209,6 +214,63 @@ v3 ablation on practice (v3 = 54,799; drop one construction and re-solve):
 | two_step (h ± w ± r) | 54,956 | +157 |
 
 Detection (`solvers/hidden.py`) takes 29 s for all 1,000 scored puzzles on one core.
+
+## Long runs (issue #11)
+
+`scripts/long_run.py` improves `submissions/best.csv` for as long as you let it. It works in passes. Each pass
+queues every puzzle that is still above its lower bound, largest gap first, and gives each one
+a beam search (`solvers/beam.py`). Pass p gets `--seconds`·2^p seconds per puzzle and a mixed-radix
+budget of `--search-budget`·4^p expansions per value.
+
+```powershell
+python scripts/long_run.py --hours 8                       # scored set, state in runs/default/
+python scripts/long_run.py --hours 8 --name overnight      # state in runs/overnight/
+# practice: make a practice best first, then run on it
+python scripts/merge.py submissions/practice_*.csv --puzzles data/practice_puzzles.csv -o submissions/practice_best.csv
+python scripts/long_run.py --puzzles data/practice_puzzles.csv --best submissions/practice_best.csv --name practice --hours 0.5 --seconds 20
+```
+
+- **Budget.** No new puzzle starts after `--hours`. The puzzles already running finish, which
+  takes up to about one per-puzzle budget. Without `--hours` the run continues until Ctrl+C or `--passes`.
+- **Resume.** Run the same command again. Improvements are replayed from `results.jsonl`, and puzzles
+  already recorded for the current pass are skipped. A hard kill loses only the puzzles that were running.
+- **Never worse, always valid.** A puzzle changes only for a strictly shorter program that
+  passes `run_program`. `best.csv` is written in full to a tmp file and swapped in with `os.replace`.
+  Before each write, the file on disk is merged back in (shortest valid program per puzzle), so a
+  `merge.py` you run in between is kept. You can submit `best.csv` at any moment.
+- **Log.** Each puzzle prints one line (`[pass 0 12/980] p 412 -> 398 (-14) ... score=...`). State lives in
+  `runs/<name>/`:
+  - `run.log`: the same lines.
+  - `progress.csv`: score over time.
+  - `results.jsonl`: one record per puzzle with the program when it improved and the ranked configurations, which later passes reuse.
+  - `best_start.csv`: a backup taken at the first start.
+- **Overnight on Windows.** Run it in a terminal of its own, or start it minimized:
+  `Start-Process -WindowStyle Minimized .venv\Scripts\python -ArgumentList 'scripts/long_run.py','--hours','8'`.
+  Turn off sleep on AC power for the night (Settings → Power, or `powercfg /change standby-timeout-ac 0`).
+
+Beam search (`solvers/beam.py`). Greedy reuse is a beam of width 1: it always builds the target that is
+cheapest next. The beam keeps the `--width` best partial programs, scored by length plus the
+estimated cost of the remaining targets. It expands each with its `--branch` cheapest next
+targets and merges duplicate states. It runs on reuse v5's configurations (refined (m, mode) and per-puzzle
+tables, from `reuse.ranked_configs`). Each round widens the beam 4×, until the time is up or no beam is
+cut any more. Past the deadline, the best partial program is finished greedily. `width = branch = 1` reproduces greedy exactly
+(`tests/test_beam.py`).
+
+Most of the gain comes from the larger mixed-radix budget, not from the beam. 32 largest-gap
+practice puzzles, 30 s each, instructions saved against the practice best:
+
+| search budget | beam | saved |
+|---:|---|---:|
+| 3,000 (reuse default) | width 4 → 4× | 5 |
+| 20,000 | width 4 → 4× | 183 |
+| 60,000 | greedy (width 1) | 195 |
+| 60,000 | width 4 → 4× | 224 |
+
+200,000 does not fit in 30 s: no configuration finishes, and the run overruns by ~14 s.
+At 120 s on 16 puzzles, 200,000 greedy saves 218 and 60,000 with the beam saves 177. This is why each pass
+multiplies the budget by 4 and only doubles the time. Practice run on 16 cores, starting from the
+practice best (45,078): 44,560 after pass 0 (3 min, `--seconds 20`), 44,375 after ~3 more minutes.
+The run was killed and resumed in between.
 
 ## Notebooks
 

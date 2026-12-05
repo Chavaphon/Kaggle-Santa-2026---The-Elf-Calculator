@@ -31,6 +31,13 @@ class ProgramBuilder:
     def done(self) -> bool:
         return not self.remaining
 
+    def copy(self) -> "ProgramBuilder":
+        """Independent copy (instructions are never mutated, so the program list is copied shallowly)."""
+        new = object.__new__(ProgramBuilder)
+        new.puzzle, new.limit = self.puzzle, self.limit
+        new.regs, new.program, new.remaining = self.regs.copy(), self.program.copy(), self.remaining.copy()
+        return new
+
     def checkpoint(self) -> tuple:
         """Snapshot to pass to rollback() if a multi-step construction hits an IllegalStep."""
         return len(self.program), self.regs.copy(), self.remaining.copy()
